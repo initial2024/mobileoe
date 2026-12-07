@@ -19,6 +19,7 @@
 
     <!-- Package visibility (Android 11+) for the system speech recognizer and text-to-speech engines. -->
     <queries>
+        <package android:name="de.kango99w.orbitadmin" />
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>
@@ -48,6 +49,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".orbit.OrbitAssistActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
+            android:exported="true"
+            android:excludeFromRecents="true" />
 
         <service
             android:name=".service.KeepAliveService"

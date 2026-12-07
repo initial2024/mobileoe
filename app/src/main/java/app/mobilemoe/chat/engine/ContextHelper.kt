@@ -34,9 +34,10 @@ object ContextHelper {
         spec.assistantPrefix, spec.assistantSuffix, spec.generationPrefix
     )
 
-    /** Tool instructions that go into the system block while tools are enabled ("" otherwise). */
-    fun extraSystem(s: AppSettings): String =
-        if (s.toolsEnabled) BuiltinTools.defaultRegistry().systemSection() else ""
+    fun extraSystem(s: AppSettings): String {
+        val latest = "Answer the latest request. Use earlier messages only when relevant. Ask briefly when unclear."
+        return PromptBuilder.composeSystem(latest, if (s.toolsEnabled) BuiltinTools.defaultRegistry().systemSection() else "")
+    }
 
     /** Prompt budget: the window minus the room kept for the reply. */
     fun promptBudget(s: AppSettings): Int = maxOf(256, s.contextTokens - s.maxNewTokens - 48)
@@ -64,9 +65,12 @@ object ContextHelper {
     }
 
     /** How full the context window would be if the conversation (plus what is being typed) were sent now. */
-    fun usage(s: AppSettings, conv: Conversation?, pendingText: String, pending: List<AttachmentRef>): ContextUsage {
+    fun usage(s: AppSettings, conv: Conversation?, pendingText: String, pending: List<AttachmentRef>,
+              startsTopic: Boolean = false): ContextUsage {
         val sendable = ArrayList<ChatMessage>()
-        if (conv != null) for (m in conv.messages) if (PromptBuilder.sendable(m)) sendable.add(m)
+        if (conv != null && !startsTopic) {
+            for (m in TopicContext.active(conv.messages)) if (PromptBuilder.sendable(m)) sendable.add(m)
+        }
         val budget = attachBudget(s)
         val pendingBlock = if (pending.isEmpty()) "" else {
             val items = ArrayList<AttachmentPrompt.Item>()
@@ -77,7 +81,8 @@ object ContextHelper {
             PromptBuilder.ATTACHMENT_EVIDENCE
         } else ""
         return ContextUsage.compute(
-            format(s.template()), systemPrompt(s), PromptBuilder.composeSystem(extraSystem(s), evidence), conv?.summary ?: "",
+            format(s.template()), systemPrompt(s), PromptBuilder.composeSystem(extraSystem(s), evidence),
+            if (startsTopic) "" else conv?.summary.orEmpty(),
             turns(sendable, budget), pendingBlock, pendingText, s.contextTokens, s.maxNewTokens, TokenEstimator.counter
         )
     }

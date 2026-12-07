@@ -103,7 +103,8 @@ data class ChatMessage(
     val folded: Boolean = false,
     /** "" for a normal message, "tool_call" (assistant turn that called a tool) or "tool_result" (synthetic user turn). */
     val kind: String = "",
-    val codeRun: LocalCodeRun? = null
+    val codeRun: LocalCodeRun? = null,
+    val startsTopic: Boolean = false
 ) {
     fun toJson(): JSONObject {
         val o = JSONObject()
@@ -125,6 +126,7 @@ data class ChatMessage(
         if (folded) o.put("folded", true)
         if (kind.isNotEmpty()) o.put("kind", kind)
         codeRun?.let { o.put("codeRun", it.toJson()) }
+        if (startsTopic) o.put("startsTopic", true)
         return o
     }
 
@@ -154,7 +156,8 @@ data class ChatMessage(
                 attachments = atts,
                 folded = o.optBoolean("folded", false),
                 kind = o.optString("kind", ""),
-                codeRun = o.optJSONObject("codeRun")?.let { LocalCodeRun.fromJson(it) }
+                codeRun = o.optJSONObject("codeRun")?.let { LocalCodeRun.fromJson(it) },
+                startsTopic = o.optBoolean("startsTopic", false)
             )
         }
     }

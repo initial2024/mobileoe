@@ -28,7 +28,8 @@ data class GenerateRequest(
     val numBos: Int,
     val extraArgs: List<String>,
     /** Text that ends the reply (the runner also prints the EOS token text, e.g. "<|eot|>"). */
-    val stopSequences: List<String>
+    val stopSequences: List<String>,
+    val privateRun: Boolean = false
 )
 
 data class GenerateResult(
@@ -106,7 +107,7 @@ class RunnerEngine(private val context: Context) {
         withContext(Dispatchers.IO) {
             val problem = checkExecutable()
             if (problem != null) {
-                _lastLog.value = problem
+                if (!req.privateRun) _lastLog.value = problem
                 return@withContext GenerateResult(null, -1, false, problem, "", false)
             }
 
@@ -114,7 +115,7 @@ class RunnerEngine(private val context: Context) {
             _running.value = true
             var promptFile: File? = null
             try {
-                val prompt = File.createTempFile("prompt-", ".txt", context.cacheDir)
+                val prompt = File.createTempFile(if (req.privateRun) "private-prompt-" else "prompt-", ".txt", context.cacheDir)
                 promptFile = prompt
                 prompt.writeText(req.prompt, Charsets.UTF_8)
 
@@ -139,7 +140,7 @@ class RunnerEngine(private val context: Context) {
                 } catch (e: IOException) {
                     val msg = "无法启动推理引擎：${e.message}\n" +
                         "（若提示 Permission denied：系统拒绝从该位置执行，请确认已按 README 使用 useLegacyPackaging 打包。）"
-                    _lastLog.value = msg + "\n\n命令：" + cmd.joinToString(" ")
+                    if (!req.privateRun) _lastLog.value = msg + "\n\n命令：" + cmd.joinToString(" ")
                     return@withContext GenerateResult(null, -1, false, msg, "", false)
                 }
                 process = proc
@@ -152,8 +153,10 @@ class RunnerEngine(private val context: Context) {
                     try {
                         proc.errorStream.bufferedReader(Charsets.UTF_8).forEachLine { line ->
                             synchronized(errLines) {
-                                errLines.add(line)
-                                if (errLines.size > 80) errLines.removeAt(0)
+                                if (!req.privateRun) {
+                                    errLines.add(line)
+                                    if (errLines.size > 80) errLines.removeAt(0)
+                                }
                             }
                         }
                     } catch (e: IOException) {
@@ -186,7 +189,7 @@ class RunnerEngine(private val context: Context) {
                     while (true) {
                         val n = input.read(buf)
                         if (n < 0) break
-                        if (head.size() < HEAD_BYTES) head.write(buf, 0, minOf(n, HEAD_BYTES - head.size()))
+                        if (!req.privateRun && head.size() < HEAD_BYTES) head.write(buf, 0, minOf(n, HEAD_BYTES - head.size()))
                         publish(parser.feed(buf, n))
                         if (parser.stopped && !watchdogStarted) {
                             watchdogStarted = true
@@ -222,7 +225,7 @@ class RunnerEngine(private val context: Context) {
                 var stderrTail = synchronized(errLines) { errLines.joinToString("\n") }
                 var stats = parser.stats()
                 val cancelled = cancelFlag.get()
-                if (!cancelled && !killedByUs.get() && (stats == null || exit != 0)) {
+                if (!req.privateRun && !cancelled && !killedByUs.get() && (stats == null || exit != 0)) {
                     // A differently built runner may log to logcat instead of stdout/stderr.
                     val fb = LogcatFallback.collect(startedAtMs, pid)
                     if (stats == null) stats = fb.stats
@@ -235,10 +238,12 @@ class RunnerEngine(private val context: Context) {
                 if (!cancelled && ((!killedByUs.get() && exit != 0) || !sawOutput)) {
                     error = explainFailure(exit, stderrTail)
                 }
-                _lastLog.value = buildLog(
-                    cmd, req, exit, cancelled, killedByUs.get(), parser, stats,
-                    head.toByteArray(), stderrTail, startedAtMs
-                )
+                if (!req.privateRun) {
+                    _lastLog.value = buildLog(
+                        cmd, req, exit, cancelled, killedByUs.get(), parser, stats,
+                        head.toByteArray(), stderrTail, startedAtMs
+                    )
+                }
                 GenerateResult(stats, exit, cancelled, error, stderrTail, sawOutput)
             } finally {
                 process?.let { if (it.isAlive) it.destroyForcibly() }

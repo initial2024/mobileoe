@@ -14,6 +14,8 @@ import app.mobilemoe.chat.engine.GenerateRequest
 import app.mobilemoe.chat.engine.GenerateResult
 import app.mobilemoe.chat.engine.PreflightCheck
 import app.mobilemoe.chat.engine.PromptBuilder
+import app.mobilemoe.chat.engine.TopicContext
+import app.mobilemoe.chat.engine.TopicMode
 import app.mobilemoe.chat.exec.CodeRunner
 import app.mobilemoe.chat.exec.LocalPythonRequest
 import app.mobilemoe.chat.service.KeepAliveService
@@ -132,7 +134,7 @@ class ChatController(private val moe: MoEApp) {
 
     // ------------------------------------------------------------------ generation
 
-    fun send(text: String, allowLocalExecution: Boolean = true): Boolean {
+    fun send(text: String, allowLocalExecution: Boolean = true, topicMode: TopicMode = TopicMode.AUTO): Boolean {
         val t = text.trim()
         if (_generating.value) return false
         if (moe.attachments.isLoading()) {
@@ -144,9 +146,10 @@ class ChatController(private val moe: MoEApp) {
         val atts: List<AttachmentRef> = moe.attachments.takeReady()
 
         val now = System.currentTimeMillis()
-        val user = ChatMessage(role = Role.USER, content = t, createdAt = now, attachments = atts)
-        val placeholder = ChatMessage(role = Role.ASSISTANT, content = "", createdAt = now)
         val existing = _currentId.value?.let { moe.chats.get(it) }
+        val startTopic = existing != null && TopicContext.startsTopic(topicMode, t, atts.isNotEmpty())
+        val user = ChatMessage(role = Role.USER, content = t, createdAt = now, attachments = atts, startsTopic = startTopic)
+        val placeholder = ChatMessage(role = Role.ASSISTANT, content = "", createdAt = now)
         val convId: String
         if (existing == null) {
             val c = Conversation(
@@ -161,7 +164,9 @@ class ChatController(private val moe: MoEApp) {
         } else {
             convId = existing.id
             moe.chats.update(convId) {
-                it.copy(messages = it.messages + user + placeholder, updatedAt = now)
+                it.copy(messages = it.messages + user + placeholder, updatedAt = now,
+                    summary = if (startTopic) "" else it.summary,
+                    compressionLog = if (startTopic) emptyList() else it.compressionLog)
             }
         }
         val localRequest = if (allowLocalExecution) LocalPythonRequest.fromTypedText(t) else null
@@ -300,7 +305,7 @@ class ChatController(private val moe: MoEApp) {
         val s = moe.settings.value
         val conv = moe.chats.get(convId) ?: return false
         val sendable = ArrayList<ChatMessage>()
-        for (m in conv.messages) if (PromptBuilder.sendable(m)) sendable.add(m)
+        for (m in TopicContext.active(conv.messages)) if (PromptBuilder.sendable(m)) sendable.add(m)
         val spec = s.template()
         val fmt = ContextHelper.format(spec)
         val turns = ContextHelper.turns(sendable, ContextHelper.attachBudget(s))
@@ -449,12 +454,17 @@ class ChatController(private val moe: MoEApp) {
         localRequest: LocalPythonRequest? = null
     ): String? {
         val conv = moe.chats.get(convId) ?: return null
-        val previous = conv.messages.dropLast(1) // last one is the empty assistant placeholder
+        val previous = TopicContext.active(conv.messages.dropLast(1)) // last one is the empty assistant placeholder
         val history = if (localRequest == null) previous else
             previous.dropLast(1) + previous.last().copy(content = localRequest.prompt)
         val spec = s.template()
         val budget = ContextHelper.promptBudget(s)
-        val instructions = if (localRequest == null) ContextHelper.extraSystem(s) else LocalPythonRequest.SYSTEM
+        val current = previous.lastOrNull { it.role == Role.USER && it.kind.isEmpty() }
+        val wordHint = if (localRequest == null && current?.startsTopic == true && TopicContext.isolatedWord(current.content)) {
+            "Address the single word in the latest message. Explain a common word briefly. For an ambiguous name, ask what the user wants to know."
+        } else ""
+        val instructions = if (localRequest == null) PromptBuilder.composeSystem(ContextHelper.extraSystem(s), wordHint)
+            else LocalPythonRequest.SYSTEM
         val built = PromptBuilder.build(spec, ContextHelper.systemPrompt(s), history, budget, conv.summary, instructions)
         val stops: List<String> = if (registry != null) spec.stops + ToolRegistry.stops().toList() else spec.stops
 

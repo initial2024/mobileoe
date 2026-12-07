@@ -85,12 +85,15 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mobilemoe.chat.Phase
 import app.mobilemoe.chat.attach.AttachState
 import app.mobilemoe.chat.engine.ContextHelper
+import app.mobilemoe.chat.engine.TopicContext
+import app.mobilemoe.chat.engine.TopicMode
 import app.mobilemoe.chat.R
 import app.mobilemoe.chat.data.ChatMessage
 import app.mobilemoe.chat.data.Conversation
 import app.mobilemoe.chat.data.Role
 import app.mobilemoe.chat.exec.LocalPythonRequest
 import app.mobilemoe.chat.moe
+import app.mobilemoe.chat.orbit.OrbitAssist
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -127,6 +130,7 @@ fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit) {
     val requestedRun = remember(input) { LocalPythonRequest.fromTypedText(input) != null }
     var calculatorOpen by rememberSaveable { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
+    var topicMode by rememberSaveable(currentId) { mutableStateOf(TopicMode.AUTO) }
     var renameTarget by remember { mutableStateOf<Conversation?>(null) }
     var renameText by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<Conversation?>(null) }
@@ -134,8 +138,10 @@ fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit) {
     var contextDialog by rememberSaveable { mutableStateOf(false) }
     val pending by app.attachments.items.collectAsStateWithLifecycle()
     val compressing by controller.compressing.collectAsStateWithLifecycle()
-    val usage = remember(current, settings, input, pending) {
-        ContextHelper.usage(settings, current, input, ContextHelper.readyRefs(pending))
+    val startsTopic = current != null && input.isNotBlank() && !generating &&
+        TopicContext.startsTopic(topicMode, input, pending.isNotEmpty())
+    val usage = remember(current, settings, input, pending, startsTopic) {
+        ContextHelper.usage(settings, current, input, ContextHelper.readyRefs(pending), startsTopic)
     }
 
     val view = LocalView.current
@@ -263,6 +269,20 @@ fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit) {
                                     onClick = { menuOpen = false; contextDialog = true }
                                 )
                                 DropdownMenuItem(
+                                    text = { Text("下一条开始新话题") },
+                                    enabled = current != null && !generating,
+                                    onClick = { menuOpen = false; topicMode = TopicMode.NEW_TOPIC }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("打开 Orbit 邮件") },
+                                    onClick = {
+                                        menuOpen = false
+                                        if (!OrbitAssist.open(context)) android.widget.Toast.makeText(
+                                            context, "请先安装永久签名版 Orbit。", android.widget.Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                )
+                                DropdownMenuItem(
                                     text = { Text("模型管理") },
                                     onClick = {
                                         menuOpen = false
@@ -378,6 +398,15 @@ fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit) {
                 if (settings.showContextBar) {
                     ContextMeter(usage, settings.compressThreshold, compressing) { contextDialog = true }
                 }
+                if (!generating && (startsTopic || topicMode != TopicMode.AUTO)) {
+                    Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (topicMode == TopicMode.CONTINUE) "本条续接上文" else "本条开启新话题",
+                            style = MaterialTheme.typography.labelSmall)
+                        TextButton(onClick = {
+                            topicMode = if (topicMode == TopicMode.CONTINUE) TopicMode.AUTO else TopicMode.CONTINUE
+                        }) { Text(if (topicMode == TopicMode.CONTINUE) "恢复自动" else "续接上文") }
+                    }
+                }
                 AttachmentBar(
                     pending,
                     app.attachments::remove,
@@ -399,7 +428,10 @@ fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit) {
                         (input.isNotBlank() || pending.any { it.state == AttachState.READY }),
                     listening = voiceMode == VoiceManager.Mode.LISTENING,
                     onSend = {
-                        if (controller.send(input)) input = ""
+                        if (controller.send(input, topicMode = topicMode)) {
+                            input = ""
+                            topicMode = TopicMode.AUTO
+                        }
                     },
                     onStop = { controller.stop() },
                     onCalculator = { calculatorOpen = true },
@@ -663,6 +695,7 @@ private fun MessageItem(
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             AttachmentChips(m.attachments)
+            if (m.startsTopic) Text("新话题", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
             if (m.content.isNotBlank()) Surface(
                 shape = RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp),
                 color = cs.primaryContainer,
