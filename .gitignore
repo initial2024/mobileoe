@@ -1,0 +1,24 @@
+*.iml
+.gradle/
+/local.properties
+/.idea/
+.DS_Store
+/build/
+/app/build/
+/captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+
+# generated checks
+__pycache__/
+*.pyc
+ci-out/
+ci-cache/
+
+# fetched Pyodide runtime (CI and local builds populate this directory)
+/app/src/main/assets/pyodide/*
+!/app/src/main/assets/pyodide/README.txt
+
+.kotlin/

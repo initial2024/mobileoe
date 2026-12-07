@@ -1,0 +1,44 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>pyodide runner</title></head>
+<body>
+<script src="/assets/pyodide/pyodide.js"></script>
+<script>
+  let py = null;
+  async function init() {
+    try {
+      py = await loadPyodide({ indexURL: "/assets/pyodide/" });
+      Android.onReady();
+    } catch (e) {
+      Android.onFail(String(e));
+    }
+  }
+  window.runPy = async function (id, code, guard, snapshot) {
+    const out = [];
+    try {
+      py.setStdout({ batched: function (s) { out.push(s); } });
+      py.setStderr({ batched: function (s) { out.push(s); } });
+      if (guard !== undefined) {
+        // Run the packaged validator before handing it the generated source as data.
+        py.runPython(guard);
+        py.globals.set("_mobilemoe_source", code);
+        py.globals.set("_mobilemoe_snapshot", snapshot === undefined ? "" : snapshot);
+        try {
+          Android.onResult(id, py.runPython("_run_local_python(_mobilemoe_source, _mobilemoe_snapshot)"));
+        } finally {
+          py.globals.delete("_mobilemoe_source");
+          py.globals.delete("_mobilemoe_snapshot");
+        }
+        return;
+      }
+      const r = await py.runPythonAsync(code);
+      if (r !== undefined && r !== null) out.push(String(r));
+    } catch (e) {
+      out.push(String(e));
+    }
+    Android.onResult(id, out.join("\n"));
+  };
+  window.addEventListener("load", init);
+</script>
+</body>
+</html>

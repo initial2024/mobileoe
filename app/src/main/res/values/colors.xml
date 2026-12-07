@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="window_bg">#FFFFFBFE</color>
+    <color name="ic_launcher_background">#FF0B1230</color>
+
+    <!-- brand palette (same as the launcher icon) -->
+    <color name="brand_navy">#FF0B1230</color>
+    <color name="brand_blue">#FF2563EB</color>
+    <color name="brand_cyan">#FF38BDF8</color>
+    <color name="brand_green">#FF34D399</color>
+    <color name="brand_amber">#FFFBBF24</color>
+</resources>
