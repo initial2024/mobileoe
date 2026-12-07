@@ -126,7 +126,7 @@ internal fun ContextDialog(
 }
 
 @Composable
-internal fun AttachButton(enabled: Boolean, onCalculator: () -> Unit, onOpenPhotos: () -> Unit) {
+internal fun AttachButton(enabled: Boolean, onCalculator: () -> Unit) {
     val manager = LocalContext.current.moe.attachments
     var expanded by remember { mutableStateOf(false) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
@@ -134,7 +134,7 @@ internal fun AttachButton(enabled: Boolean, onCalculator: () -> Unit, onOpenPhot
     }
     Box {
         IconButton(enabled = enabled, onClick = { expanded = true }) {
-            Icon(Icons.Filled.Add, contentDescription = "附件与本机工具")
+            Icon(Icons.Filled.Add, contentDescription = "附件与本机计算")
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             DropdownMenuItem(text = { Text("文件") }, onClick = {
@@ -152,10 +152,6 @@ internal fun AttachButton(enabled: Boolean, onCalculator: () -> Unit, onOpenPhot
             DropdownMenuItem(text = { Text("本机计算") }, onClick = {
                 expanded = false
                 onCalculator()
-            })
-            DropdownMenuItem(text = { Text("整理私人图片") }, onClick = {
-                expanded = false
-                onOpenPhotos()
             })
         }
     }

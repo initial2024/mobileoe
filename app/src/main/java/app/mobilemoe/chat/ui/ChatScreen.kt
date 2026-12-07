@@ -96,7 +96,7 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit, onOpenPhotos: () -> Unit) {
+fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit) {
     val context = LocalContext.current
     val app = remember { context.moe }
     val controller = app.controller
@@ -403,7 +403,6 @@ fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit, onOpenPhoto
                     },
                     onStop = { controller.stop() },
                     onCalculator = { calculatorOpen = true },
-                    onOpenPhotos = onOpenPhotos,
                     onMic = {
                         if (voiceMode == VoiceManager.Mode.LISTENING) {
                             voice.stopListening()
@@ -836,7 +835,6 @@ private fun InputBar(
     onSend: () -> Unit,
     onStop: () -> Unit,
     onCalculator: () -> Unit,
-    onOpenPhotos: () -> Unit,
     onMic: () -> Unit
 ) {
     Surface(tonalElevation = 3.dp) {
@@ -846,7 +844,7 @@ private fun InputBar(
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.Bottom
         ) {
-            AttachButton(enabled = !generating, onCalculator = onCalculator, onOpenPhotos = onOpenPhotos)
+            AttachButton(enabled = !generating, onCalculator = onCalculator)
             OutlinedTextField(
                 value = value,
                 onValueChange = onValueChange,
