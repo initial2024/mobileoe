@@ -86,6 +86,7 @@ import app.mobilemoe.chat.Phase
 import app.mobilemoe.chat.attach.AttachState
 import app.mobilemoe.chat.engine.ContextHelper
 import app.mobilemoe.chat.engine.DeviceClock
+import app.mobilemoe.chat.engine.SshInspection
 import app.mobilemoe.chat.engine.TopicContext
 import app.mobilemoe.chat.engine.TopicMode
 import app.mobilemoe.chat.R
@@ -776,7 +777,7 @@ private fun MessageItem(
                     TextButton(onClick = onCopy) { Text("复制", style = MaterialTheme.typography.labelMedium) }
                     TextButton(onClick = onSpeak) { Text("朗读", style = MaterialTheme.typography.labelMedium) }
                 }
-                if (isLast && !busy) {
+                if (isLast && !busy && m.kind != SshInspection.MESSAGE_KIND) {
                     TextButton(onClick = onRegenerate) {
                         Text(if (m.kind == DeviceClock.MESSAGE_KIND) "刷新" else "重新生成",
                             style = MaterialTheme.typography.labelMedium)

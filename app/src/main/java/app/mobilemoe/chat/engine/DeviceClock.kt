@@ -6,6 +6,7 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.text.RegexOption
 
 /** Explicit clock queries are answered from Android's system clock without a model call. */
 internal object DeviceClock {

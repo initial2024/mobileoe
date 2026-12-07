@@ -16,6 +16,7 @@ import app.mobilemoe.chat.engine.DeviceClock
 import app.mobilemoe.chat.engine.PreflightCheck
 import app.mobilemoe.chat.engine.PromptBuilder
 import app.mobilemoe.chat.engine.ReplyRevision
+import app.mobilemoe.chat.engine.SshInspection
 import app.mobilemoe.chat.engine.TopicContext
 import app.mobilemoe.chat.engine.TopicMode
 import app.mobilemoe.chat.exec.CodeRunner
@@ -145,7 +146,9 @@ class ChatController(private val moe: MoEApp) {
         }
         val pending = moe.attachments.readyRefs()
         if (t.isEmpty() && pending.isEmpty()) return false
-        val local = if (pending.isEmpty()) DeviceClock.reply(t) else null
+        val localTime = if (pending.isEmpty()) DeviceClock.reply(t) else null
+        val localSsh = if (pending.isEmpty() && localTime == null) SshInspection.reply(t) else null
+        val local = localTime ?: localSsh
         val ready = if (local == null) ready() ?: return false else null
         val atts: List<AttachmentRef> = moe.attachments.takeReady()
 
@@ -153,9 +156,13 @@ class ChatController(private val moe: MoEApp) {
         val existing = _currentId.value?.let { moe.chats.get(it) }
         val startTopic = existing != null && TopicContext.startsTopic(topicMode, t, atts.isNotEmpty())
         val user = ChatMessage(role = Role.USER, content = t, createdAt = now, attachments = atts, startsTopic = startTopic)
-        val reply = if (local == null) ChatMessage(role = Role.ASSISTANT, content = "", createdAt = now)
-            else ChatMessage(role = Role.ASSISTANT, content = local, createdAt = now,
+        val reply = when {
+            localTime != null -> ChatMessage(role = Role.ASSISTANT, content = localTime, createdAt = now,
                 kind = DeviceClock.MESSAGE_KIND, note = "手机系统时钟 · 查询时刻")
+            localSsh != null -> ChatMessage(role = Role.ASSISTANT, content = localSsh, createdAt = now,
+                kind = SshInspection.MESSAGE_KIND, note = "本机解析 · SSH 参数")
+            else -> ChatMessage(role = Role.ASSISTANT, content = "", createdAt = now)
+        }
         val convId: String
         if (existing == null) {
             val c = Conversation(

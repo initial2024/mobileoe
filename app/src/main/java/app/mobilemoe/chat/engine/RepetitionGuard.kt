@@ -1,6 +1,7 @@
 package app.mobilemoe.chat.engine
 
 import java.util.Locale
+import kotlin.collections.ArrayDeque
 
 /** Inspect generated prose after the stream parser has removed prompt echoes and control tokens. */
 internal class RepetitionGuard {
