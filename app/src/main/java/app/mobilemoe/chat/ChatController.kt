@@ -1,0 +1,489 @@
+package app.mobilemoe.chat
+
+import android.app.ActivityManager
+import android.os.SystemClock
+import app.mobilemoe.chat.data.AppSettings
+import app.mobilemoe.chat.data.ChatMessage
+import app.mobilemoe.chat.data.Conversation
+import app.mobilemoe.chat.data.GenStats
+import app.mobilemoe.chat.data.ModelInfo
+import app.mobilemoe.chat.data.Role
+import app.mobilemoe.chat.engine.GenerateRequest
+import app.mobilemoe.chat.engine.GenerateResult
+import app.mobilemoe.chat.engine.PreflightCheck
+import app.mobilemoe.chat.engine.PromptBuilder
+import app.mobilemoe.chat.service.KeepAliveService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+import app.mobilemoe.chat.data.AttachmentRef
+import app.mobilemoe.chat.engine.ContextHelper
+import app.mobilemoe.chat.engine.TokenEstimator
+import app.mobilemoe.chat.tokens.ContextCompressor
+import app.mobilemoe.chat.tools.BuiltinTools
+import app.mobilemoe.chat.tools.ToolRegistry
+import app.mobilemoe.chat.tools.ToolRunner
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+enum class Phase { IDLE, LOADING, STREAMING }
+
+/**
+ * All chat logic: which conversation is open, building prompts, running the engine, and writing the
+ * streamed reply back into the conversation. Lives for the whole process.
+ */
+class ChatController(private val moe: MoEApp) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val _currentId = MutableStateFlow<String?>(null)
+    /** null = a fresh, not yet created conversation. */
+    val currentId: StateFlow<String?> = _currentId.asStateFlow()
+
+    private val _generating = MutableStateFlow(false)
+    val generating: StateFlow<Boolean> = _generating.asStateFlow()
+
+    private val _phase = MutableStateFlow(Phase.IDLE)
+    val phase: StateFlow<Phase> = _phase.asStateFlow()
+
+    private val _compressing = MutableStateFlow(false)
+    /** true while the context is being compressed (the model may be asked for a summary). */
+    val compressing: StateFlow<Boolean> = _compressing.asStateFlow()
+
+    private val maxToolRounds = 3
+
+    private val _error = MutableStateFlow<String?>(null)
+    val error: StateFlow<String?> = _error.asStateFlow()
+
+    private var job: Job? = null
+    private val _generatingConversation = MutableStateFlow<String?>(null)
+    val generatingConversation = _generatingConversation.asStateFlow()
+
+    @Volatile
+    private var stopRequested = false
+
+    private class Ready(val model: ModelInfo, val tokenizer: String)
+
+    // ------------------------------------------------------------------ navigation
+
+    fun newChat() {
+        _currentId.value = null
+    }
+
+    fun select(id: String) {
+        _currentId.value = id
+    }
+
+    fun reportAttachmentLimit(limit: Int) {
+        _error.value = "每条消息最多添加 $limit 个附件。"
+    }
+
+    fun clearError() {
+        _error.value = null
+    }
+
+    fun rename(id: String, title: String) {
+        val t = title.trim()
+        if (t.isEmpty()) return
+        moe.chats.update(id) { it.copy(title = t) }
+        scope.launch { moe.chats.persist(id) }
+    }
+
+    fun delete(id: String) {
+        if (_generating.value && _generatingConversation.value == id) {
+            _error.value = "这个对话正在生成，请先点停止再删除。"
+            return
+        }
+        if (_currentId.value == id) _currentId.value = null
+        scope.launch { moe.chats.delete(id) }
+    }
+
+    fun exportText(c: Conversation): String {
+        val sb = StringBuilder()
+        sb.append("# ").append(c.title).append("\n\n")
+        if (c.summary.isNotBlank()) sb.append("**早先对话的摘要**\n").append(c.summary.trim()).append("\n\n")
+        for (m in c.messages) {
+            val who = if (m.role == Role.USER) "我" else "MobileMoE"
+            sb.append("**").append(who).append("**\n").append(m.content.trim()).append("\n")
+            for (a in m.attachments) sb.append("（附件：").append(a.name).append("）\n")
+            sb.append("\n")
+        }
+        return sb.toString().trim()
+    }
+
+    // ------------------------------------------------------------------ generation
+
+    fun send(text: String): Boolean {
+        val t = text.trim()
+        if (_generating.value) return false
+        if (moe.attachments.isLoading()) {
+            _error.value = "附件还在读取，请稍等一下再发送。"
+            return false
+        }
+        if (t.isEmpty() && moe.attachments.readyRefs().isEmpty()) return false
+        val ready = ready() ?: return false
+        val atts: List<AttachmentRef> = moe.attachments.takeReady()
+
+        val now = System.currentTimeMillis()
+        val user = ChatMessage(role = Role.USER, content = t, createdAt = now, attachments = atts)
+        val placeholder = ChatMessage(role = Role.ASSISTANT, content = "", createdAt = now)
+        val existing = _currentId.value?.let { moe.chats.get(it) }
+        val convId: String
+        if (existing == null) {
+            val c = Conversation(
+                title = autoTitle(if (t.isNotEmpty()) t else (atts.firstOrNull()?.name ?: "附件")),
+                createdAt = now,
+                updatedAt = now,
+                messages = listOf(user, placeholder)
+            )
+            moe.chats.add(c)
+            convId = c.id
+            _currentId.value = c.id
+        } else {
+            convId = existing.id
+            moe.chats.update(convId) {
+                it.copy(messages = it.messages + user + placeholder, updatedAt = now)
+            }
+        }
+        startGeneration(convId, ready)
+        return true
+    }
+
+    fun regenerate() {
+        if (_generating.value) return
+        val id = _currentId.value ?: return
+        val conv = moe.chats.get(id) ?: return
+        val lastUser = conv.messages.indexOfLast { it.role == Role.USER && it.kind.isEmpty() && !it.folded }
+        if (lastUser < 0) return
+        val msgs = conv.messages.take(lastUser + 1)
+        val ready = ready() ?: return
+
+        val placeholder = ChatMessage(role = Role.ASSISTANT, content = "")
+        val kept = msgs
+        moe.chats.update(id) {
+            it.copy(messages = kept + placeholder, updatedAt = System.currentTimeMillis())
+        }
+        startGeneration(id, ready)
+    }
+
+    fun stop() {
+        if (!_generating.value) return
+        stopRequested = true
+        moe.engine.cancel()
+    }
+
+    private fun ready(): Ready? {
+        val s = moe.settings.value
+        val model = moe.models.find(s.activeModel)
+        if (model == null) {
+            _error.value = "还没有可用的模型。请先打开「模型」页，导入 MobileMoE 的 model.pte 和分词器文件，并选中它。"
+            return null
+        }
+        if (moe.engine.running.value) {
+            _error.value = "推理引擎正在运行，请先结束当前任务。"
+            return null
+        }
+        val manager = moe.getSystemService(ActivityManager::class.java)
+        val memory = ActivityManager.MemoryInfo().also(manager::getMemoryInfo)
+        if (memory.lowMemory) {
+            _error.value = "系统当前可用内存不足。请关闭其他应用，或切换到较小的模型。"
+            return null
+        }
+        val tokenizer = model.tokenizerPath
+        if (tokenizer == null) {
+            _error.value = "模型文件夹里缺少分词器（tokenizer.json + tokenizer_config.json）。"
+            return null
+        }
+        val problems = PreflightCheck.errorText(PreflightCheck.run(moe, model, tokenizer))
+        if (problems.isNotEmpty()) {
+            _error.value = "运行前检查未通过：\n" + problems
+            return null
+        }
+        return Ready(model, tokenizer)
+    }
+
+    private fun startGeneration(convId: String, ready: Ready) {
+        stopRequested = false
+        moe.engine.prepare()
+        _generatingConversation.value = convId
+        _generating.value = true
+        _phase.value = Phase.LOADING
+        KeepAliveService.start(moe)
+
+        job = scope.launch {
+            try {
+                maybeAutoCompress(convId, ready)
+                if (stopRequested) {
+                    moe.chats.update(convId) { replaceLastAssistant(it, "", null, "已停止", null) }
+                } else {
+                    runGeneration(convId, ready)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                val msg = "发生内部错误：" + (e.message ?: e.javaClass.simpleName)
+                moe.chats.update(convId) { c -> replaceLastAssistant(c, "", null, null, msg) }
+            } finally {
+                _generatingConversation.value = null
+                _generating.value = false
+                _compressing.value = false
+                _phase.value = Phase.IDLE
+                KeepAliveService.stop(moe)
+                withContext(NonCancellable) { moe.chats.persist(convId) }
+            }
+        }
+    }
+
+    /** One-click compression from the context dialog: [smart] asks the model for the summary, otherwise a local digest is made. */
+    fun compress(smart: Boolean) {
+        if (_generating.value) return
+        val id = _currentId.value ?: return
+        val prepared: Ready? = if (smart) (ready() ?: return) else null
+        stopRequested = false
+        moe.engine.prepare()
+        _generatingConversation.value = id
+        _generating.value = true
+        _compressing.value = true
+        _phase.value = Phase.LOADING
+        KeepAliveService.start(moe, "正在压缩上下文…")
+        job = scope.launch {
+            try {
+                compressNow(id, prepared, smart, false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                _error.value = "压缩失败：" + (e.message ?: e.javaClass.simpleName)
+            } finally {
+                _generatingConversation.value = null
+                _generating.value = false
+                _compressing.value = false
+                _phase.value = Phase.IDLE
+                KeepAliveService.stop(moe)
+                withContext(NonCancellable) { moe.chats.persist(id) }
+            }
+        }
+    }
+
+    private suspend fun maybeAutoCompress(convId: String, ready: Ready) {
+        val s = moe.settings.value
+        if (!s.autoCompress) return
+        val conv = moe.chats.get(convId) ?: return
+        val usage = ContextHelper.usage(s, conv, "", emptyList())
+        if (usage.fraction() * 100 < s.compressThreshold) return
+        _compressing.value = true
+        compressNow(convId, ready, true, true)
+        _compressing.value = false
+    }
+
+    private suspend fun compressNow(convId: String, ready: Ready?, smart: Boolean, quiet: Boolean): Boolean {
+        val s = moe.settings.value
+        val conv = moe.chats.get(convId) ?: return false
+        val sendable = ArrayList<ChatMessage>()
+        for (m in conv.messages) if (PromptBuilder.sendable(m)) sendable.add(m)
+        val spec = s.template()
+        val fmt = ContextHelper.format(spec)
+        val turns = ContextHelper.turns(sendable, ContextHelper.attachBudget(s))
+        val plan = ContextCompressor.plan(
+            fmt, s.systemPrompt, ContextHelper.extraSystem(s), conv.summary, turns,
+            s.contextTokens, s.maxNewTokens, s.keepLastMessages, TokenEstimator.counter
+        )
+        if (!plan.worthIt()) {
+            if (!quiet) _error.value = "对话还太短，没有可以压缩的内容。"
+            return false
+        }
+        val foldedTurns = turns.subList(0, plan.foldCount)
+        val foldedIds = HashSet<String>()
+        for (i in 0 until plan.foldCount) foldedIds.add(sendable[i].id)
+
+        var summary = ""
+        var usedModel = false
+        if (smart && ready != null) {
+            val prompt = ContextCompressor.summaryPrompt(
+                fmt, conv.summary, foldedTurns, s.contextTokens, plan.summaryMaxTokens, TokenEstimator.counter
+            )
+            val req = GenerateRequest(
+                modelFile = ready.model.pte,
+                dataFiles = ready.model.dataFiles,
+                tokenizerPath = ready.tokenizer,
+                prompt = prompt,
+                temperature = 0.2f,
+                maxNewTokens = plan.summaryMaxTokens,
+                cpuThreads = s.cpuThreads,
+                numBos = s.numBos,
+                extraArgs = s.extraArgs.trim().split(Regex("\\s+")).filter { it.isNotEmpty() },
+                stopSequences = spec.stops
+            )
+            val acc = StringBuilder()
+            val result = moe.engine.generate(req) { d -> acc.append(d) }
+            if (result.cancelled) return false
+            if (result.error == null) summary = ContextCompressor.cleanSummary(acc.toString())
+            usedModel = summary.isNotEmpty()
+            val st = result.stats
+            if (st != null && st.promptTokens > 0) {
+                moe.calibrator.observe(prompt, st.promptTokens, s.numBos)
+                moe.saveCalibrator()
+            }
+            if (!usedModel && !quiet) {
+                _error.value = "模型没能给出摘要，已改用快速压缩。" + (if (result.error != null) "\n" + result.error else "")
+            }
+        }
+        if (summary.isEmpty()) summary = ContextCompressor.quickDigest(conv.summary, foldedTurns, 1500)
+        if (summary.isEmpty()) return false
+        val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+        val line = stamp + " · " + (if (usedModel) "智能压缩" else "快速压缩") + " · 折叠 " + plan.foldCount +
+            " 条 · 约 " + plan.tokensBefore + " → " + plan.tokensAfter + " tokens"
+        moe.chats.update(convId) { c ->
+            c.copy(
+                messages = c.messages.map { if (it.id in foldedIds) it.copy(folded = true) else it },
+                summary = summary,
+                compressionLog = c.compressionLog + line,
+                updatedAt = System.currentTimeMillis()
+            )
+        }
+        return true
+    }
+
+    private suspend fun runGeneration(convId: String, ready: Ready) {
+        val s: AppSettings = moe.settings.value
+        val registry: ToolRegistry? = if (s.toolsEnabled) BuiltinTools.defaultRegistry() else null
+        var round = 0
+        while (true) {
+            val raw = generateOnce(convId, ready, s, registry) ?: return
+            if (registry == null || stopRequested) return
+            val call = ToolRegistry.parseCall(raw) ?: return
+            if (round >= maxToolRounds) return
+            round++
+            val before = call.before.trim()
+            val callText = if (call.error == null) {
+                (if (before.isEmpty()) "" else before + "\n") + ToolRegistry.OPEN + call.rawJson + ToolRegistry.CLOSE
+            } else {
+                raw.trim()
+            }
+            val result = withContext(Dispatchers.Default) { ToolRunner.run(registry, call, 8000L) }
+            val resultMsg = ChatMessage(role = Role.USER, content = ToolRunner.resultMessage(call, result), kind = "tool_result")
+            val placeholder = ChatMessage(role = Role.ASSISTANT, content = "")
+            moe.chats.update(convId) { c ->
+                val msgs = c.messages
+                val last = msgs.lastOrNull()
+                if (last == null || last.role != Role.ASSISTANT) {
+                    c
+                } else {
+                    c.copy(
+                        messages = msgs.dropLast(1) + last.copy(content = callText, kind = "tool_call") + resultMsg + placeholder,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                }
+            }
+            _phase.value = Phase.LOADING
+        }
+    }
+
+    /**
+     * One run of the model for the last (empty) assistant message.
+     * @return the raw reply, or null if the run was stopped, failed or gave nothing
+     */
+    private suspend fun generateOnce(convId: String, ready: Ready, s: AppSettings, registry: ToolRegistry?): String? {
+        val conv = moe.chats.get(convId) ?: return null
+        val history = conv.messages.dropLast(1) // last one is the empty assistant placeholder
+        val spec = s.template()
+        val budget = ContextHelper.promptBudget(s)
+        val built = PromptBuilder.build(spec, s.systemPrompt, history, budget, conv.summary, ContextHelper.extraSystem(s))
+        val stops: List<String> = if (registry != null) spec.stops + ToolRegistry.stops().toList() else spec.stops
+
+        val req = GenerateRequest(
+            modelFile = ready.model.pte,
+            dataFiles = ready.model.dataFiles,
+            tokenizerPath = ready.tokenizer,
+            prompt = built.text,
+            temperature = s.temperature.coerceIn(0f, 1f),
+            maxNewTokens = s.maxNewTokens,
+            cpuThreads = s.cpuThreads,
+            numBos = s.numBos,
+            extraArgs = s.extraArgs.trim().split(Regex("\\s+")).filter { it.isNotEmpty() },
+            stopSequences = stops
+        )
+
+        val acc = StringBuilder()
+        var lastPush = 0L
+        val result: GenerateResult = if (stopRequested) {
+            GenerateResult(null, 0, true, null, "", false)
+        } else {
+            moe.engine.generate(req) { delta ->
+                acc.append(delta)
+                if (_phase.value != Phase.STREAMING) _phase.value = Phase.STREAMING
+                val now = SystemClock.uptimeMillis()
+                if (now - lastPush >= 40L) {
+                    lastPush = now
+                    setAssistantText(convId, acc.toString())
+                }
+            }
+        }
+
+        val text = acc.toString().trim()
+        var note: String? = null
+        if (result.cancelled) {
+            note = "已停止"
+        } else if (result.error == null && text.isEmpty()) {
+            note = "（模型没有返回内容）"
+        }
+        if (built.droppedMessages > 0) {
+            val extra = "为适应上下文长度，已省略最早的 ${built.droppedMessages} 条消息"
+            note = if (note == null) extra else "$note · $extra"
+        }
+        if (built.truncatedLast) {
+            val extra = "输入太长，已截去开头部分"
+            note = if (note == null) extra else "$note · $extra"
+        }
+        val finalNote = note
+        val finalError = result.error
+        val stats = result.stats
+        moe.chats.update(convId) { c -> replaceLastAssistant(c, text, stats, finalNote, finalError) }
+        // learn from the real token count so the context meter gets more accurate
+        if (stats != null && stats.promptTokens > 0) {
+            moe.calibrator.observe(built.text, stats.promptTokens, s.numBos)
+            moe.saveCalibrator()
+        }
+        if (result.cancelled || result.error != null || text.isEmpty()) return null
+        return text
+    }
+
+    private fun setAssistantText(convId: String, text: String) {
+        moe.chats.update(convId) { c ->
+            val msgs = c.messages
+            val last = msgs.lastOrNull()
+            if (last == null || last.role != Role.ASSISTANT) {
+                c
+            } else {
+                c.copy(messages = msgs.dropLast(1) + last.copy(content = text))
+            }
+        }
+    }
+
+    private fun replaceLastAssistant(
+        c: Conversation,
+        text: String,
+        stats: GenStats?,
+        note: String?,
+        error: String?
+    ): Conversation {
+        val msgs = c.messages
+        val last = msgs.lastOrNull()
+        if (last == null || last.role != Role.ASSISTANT) return c
+        val updated = last.copy(content = text, stats = stats, note = note, error = error)
+        return c.copy(messages = msgs.dropLast(1) + updated, updatedAt = System.currentTimeMillis())
+    }
+
+    private fun autoTitle(t: String): String {
+        val one = t.replace('\n', ' ').trim()
+        return if (one.length <= 24) one else one.take(24) + "…"
+    }
+}

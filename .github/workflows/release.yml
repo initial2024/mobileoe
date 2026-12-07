@@ -1,0 +1,269 @@
+# Tag creation builds a signed dry run when this workflow is dispatched on the tag.
+# Publishing requires explicitly dispatching the workflow on a tag with publish enabled.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "发布到 Releases（“Use workflow from”必须选 tag；不勾 = 只试跑：构建 + 签名 + 上传 artifact）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash   # = bash -eo pipefail, so `gradle ... | tee` keeps gradle's exit code
+
+env:
+  GRADLE_VERSION: "8.9"       # keep in sync with build-apk.yml
+  PYODIDE_VERSION: "v0.26.4"  # keep in sync with build-apk.yml and app/src/main/assets/pyodide/README.txt
+
+jobs:
+  release:
+    name: "构建并签名 release APK"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write   # only this job may create / update a Release
+    steps:
+      - name: "取代码（全部历史，用来算 versionCode 和更新说明）"
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: "装 JDK 17"
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: "准备 Android SDK"
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+
+      - name: "准备 Gradle（带缓存）"
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+          cache-provider: basic
+
+      - name: "解析版本 / 是否发布"
+        id: ctx
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          sha7="${COMMIT_SHA::7}"
+          if [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
+            version="${tag#v}"
+            label="$tag"
+          else
+            tag=""
+            version="0.0.0-dev.${sha7}"
+            label="dev-run${GITHUB_RUN_NUMBER}-${sha7}"
+          fi
+          safe=$(printf '%s' "$label" | tr -c 'A-Za-z0-9._-' '_')
+          publish=false
+          if [ "$REF_TYPE" = "tag" ]; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_PUBLISH" = "true" ]; then
+              publish=true
+            fi
+          fi
+          code=$(git rev-list --count HEAD)
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "code=$code"
+            echo "label=$safe"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+          echo "tag=$tag version=$version code=$code label=$safe publish=$publish"
+
+      - name: "构建与发布前检查"
+        run: |
+          python3 tools/check_import.py
+          python3 tools/verify_static.py
+          python3 tools/verify_compile_risks.py
+          sh tools/selftest/run-features.sh
+          sh tools/selftest/run.sh
+          python3 tools/proto/test_stream_parser.py
+          python3 tools/ci/selftest.py
+          python3 tools/ci/check_workflows.py
+
+      - name: "恢复 Pyodide 缓存"
+        uses: actions/cache@v5
+        with:
+          path: ci-cache/pyodide
+          key: pyodide-${{ env.PYODIDE_VERSION }}
+
+      - name: "准备 Pyodide（缓存没命中才下载，失败不影响构建）"
+        run: bash tools/ci/fetch_pyodide.sh "$PYODIDE_VERSION"
+
+      - name: "构建 release APK"
+        id: assemble
+        env:
+          VERSION_NAME: ${{ steps.ctx.outputs.version }}
+          VERSION_CODE: ${{ steps.ctx.outputs.code }}
+        run: |
+          mkdir -p ci-out
+          gradle :app:testDebugUnitTest :app:lintRelease :app:assembleRelease --console=plain \
+            -Pmoe.versionName="$VERSION_NAME" -Pmoe.versionCode="$VERSION_CODE" 2>&1 | tee ci-out/build.log
+
+      # assembleRelease produces an unsigned APK. Signing secrets are scoped to this step.
+      - name: "签名并校验"
+        id: sign
+        env:
+          LABEL: ${{ steps.ctx.outputs.label }}
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          REQUIRE_RELEASE_KEY: ${{ steps.ctx.outputs.publish == 'true' && 'true' || vars.REQUIRE_RELEASE_KEY }}
+        run: |
+          shopt -s nullglob
+          files=(app/build/outputs/apk/release/*.apk)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error title=没找到 APK::app/build/outputs/apk/release/ 下没有 .apk"
+            exit 1
+          fi
+          name="MobileMoEChat-${LABEL}.apk"
+          python3 tools/ci/sign_apk.py "${files[0]}" "ci-out/$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          (cd ci-out && sha256sum "$name" > "$name.sha256")
+
+      - name: "校验 APK 与永久签名"
+        env:
+          APK_NAME: ${{ steps.sign.outputs.name }}
+          KEY_KIND: ${{ steps.sign.outputs.key_kind }}
+          CERT_SHA256: ${{ steps.sign.outputs.cert_sha256 }}
+        run: |
+          python3 tools/check_candidate_apk.py "ci-out/$APK_NAME"
+          if [ "$KEY_KIND" = release ]; then
+            ci_cert="$(keytool -exportcert -keystore keystore/mobilemoe-ci.jks -storepass mobilemoe -alias mobilemoe | sha256sum | cut -d' ' -f1)"
+            if [[ ! "$CERT_SHA256" =~ ^[a-fA-F0-9]{64}$ ]] || [[ "${CERT_SHA256,,}" = "$ci_cert" ]]; then
+              echo "::error::发布证书缺失或与公开 CI 测试证书相同"
+              exit 1
+            fi
+          fi
+
+      - name: "APK 信息（写进运行摘要）"
+        continue-on-error: true
+        env:
+          APK_NAME: ${{ steps.sign.outputs.name }}
+          TAG: ${{ steps.ctx.outputs.tag }}
+          VERSION: ${{ steps.ctx.outputs.version }}
+          PUBLISH: ${{ steps.ctx.outputs.publish }}
+        run: |
+          {
+            if [ "$PUBLISH" = "true" ]; then
+              echo "### ✅ $TAG 的 release APK 已构建并签名"
+            else
+              echo "### ✅ 试跑完成：release APK 已构建并签名（没有发布）"
+            fi
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          expect=()
+          if [ -n "$TAG" ]; then expect=(--expect-version "$VERSION"); fi
+          python3 tools/ci/ci_report.py apk-info "ci-out/$APK_NAME" \
+            --ci-keystore keystore/mobilemoe-ci.jks ${expect[@]+"${expect[@]}"} --out ci-out/apk-info.md
+          cat ci-out/apk-info.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "生成发布说明"
+        if: ${{ steps.ctx.outputs.publish == 'true' }}
+        continue-on-error: true
+        env:
+          TAG: ${{ steps.ctx.outputs.tag }}
+          APK_NAME: ${{ steps.sign.outputs.name }}
+          KEY_KIND: ${{ steps.sign.outputs.key_kind }}
+          CERT: ${{ steps.sign.outputs.cert_sha256 }}
+        run: |
+          python3 tools/ci/ci_report.py notes --tag "$TAG" --apk "ci-out/$APK_NAME" \
+            --key-kind "$KEY_KIND" --cert "$CERT" --out ci-out/release-notes.md
+
+      # Always keep a copy as a run artifact too (dry runs: this is the only output). Plain APK, no zip.
+      - name: "上传签名后的 APK（直接下载）"
+        id: up_direct
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          path: ci-out/${{ steps.sign.outputs.name }}
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
+      - name: "上传签名后的 APK（备用：zip 包）"
+        if: ${{ steps.up_direct.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: MobileMoEChat-release-run${{ github.run_number }}
+          path: ci-out/${{ steps.sign.outputs.name }}
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
+      - name: "发布到 GitHub Releases"
+        if: ${{ steps.ctx.outputs.publish == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.ctx.outputs.tag }}
+          APK_NAME: ${{ steps.sign.outputs.name }}
+          KEY_KIND: ${{ steps.sign.outputs.key_kind }}
+        run: |
+          apk="ci-out/$APK_NAME"
+          sha="ci-out/$APK_NAME.sha256"
+          if [ ! -s ci-out/release-notes.md ]; then
+            printf 'MobileMoE Chat %s\n' "$TAG" > ci-out/release-notes.md
+          fi
+          # CI-key builds and tags like v1.0.0-rc1 are marked as pre-releases.
+          pre=()
+          if [ "$KEY_KIND" != "release" ] || [[ "$TAG" == *-* ]]; then
+            pre=(--prerelease)
+          fi
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "Release $TAG 已存在：只上传 / 覆盖 APK 附件，不改标题和说明"
+            gh release upload "$TAG" "$apk" "$sha" --clobber
+          else
+            gh release create "$TAG" "$apk" "$sha" \
+              --title "MobileMoE Chat $TAG" --notes-file ci-out/release-notes.md ${pre[@]+"${pre[@]}"}
+          fi
+          {
+            echo
+            echo "### 🚀 已发布"
+            echo
+            echo "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "摘要：编译错误"
+        if: ${{ failure() && steps.assemble.outcome == 'failure' }}
+        continue-on-error: true
+        run: |
+          python3 tools/ci/ci_report.py errors ci-out/build.log \
+            --root "$GITHUB_WORKSPACE" --annotate --out ci-out/build-errors.md
+          cat ci-out/build-errors.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "失败时上传报告（日志 + Gradle 报告）"
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: MobileMoEChat-release-reports-run${{ github.run_number }}
+          path: |
+            ci-out/*.log
+            ci-out/*.md
+            app/build/reports/
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true

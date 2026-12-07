@@ -1,0 +1,67 @@
+package app.mobilemoe.chat.engine
+
+import app.mobilemoe.chat.attach.AttachState
+import app.mobilemoe.chat.attach.AttachmentPrompt
+import app.mobilemoe.chat.attach.PendingAttachment
+import app.mobilemoe.chat.data.AppSettings
+import app.mobilemoe.chat.data.AttachmentRef
+import app.mobilemoe.chat.data.ChatMessage
+import app.mobilemoe.chat.data.Conversation
+import app.mobilemoe.chat.data.Role
+import app.mobilemoe.chat.data.TemplateSpec
+import app.mobilemoe.chat.tokens.ContextUsage
+import app.mobilemoe.chat.tokens.PromptFormat
+import app.mobilemoe.chat.tokens.Turn
+import app.mobilemoe.chat.tools.BuiltinTools
+
+/** Glue between the conversation data and the Java helpers for token usage and context compression. */
+object ContextHelper {
+    fun format(spec: TemplateSpec): PromptFormat = PromptFormat(
+        spec.bos, spec.systemPrefix, spec.systemSuffix, spec.userPrefix, spec.userSuffix,
+        spec.assistantPrefix, spec.assistantSuffix, spec.generationPrefix
+    )
+
+    /** Tool instructions that go into the system block while tools are enabled ("" otherwise). */
+    fun extraSystem(s: AppSettings): String =
+        if (s.toolsEnabled) BuiltinTools.defaultRegistry().systemSection() else ""
+
+    /** Prompt budget: the window minus the room kept for the reply. */
+    fun promptBudget(s: AppSettings): Int = maxOf(256, s.contextTokens - s.maxNewTokens - 48)
+
+    fun attachBudget(s: AppSettings): Int = maxOf(400, promptBudget(s) / 2)
+
+    /** The messages that would be sent, as Java-friendly turns (attachment text already cut to its share of the budget). */
+    fun turns(sendable: List<ChatMessage>, attachBudgetTokens: Int): List<Turn> {
+        var withAttachments = 0
+        for (m in sendable) if (m.role == Role.USER && m.attachments.isNotEmpty()) withAttachments++
+        val perMessage = if (withAttachments == 0) 0 else maxOf(200, attachBudgetTokens / withAttachments)
+        val out = ArrayList<Turn>()
+        for (m in sendable) {
+            val block = if (m.role == Role.USER) PromptBuilder.attachmentBlock(m, perMessage) else ""
+            out.add(Turn(m.role == Role.USER, m.content.trim(), block))
+        }
+        return out
+    }
+
+    fun readyRefs(items: List<PendingAttachment>): List<AttachmentRef> {
+        val out = ArrayList<AttachmentRef>()
+        for (it in items) if (it.state == AttachState.READY) out.add(it.toRef())
+        return out
+    }
+
+    /** How full the context window would be if the conversation (plus what is being typed) were sent now. */
+    fun usage(s: AppSettings, conv: Conversation?, pendingText: String, pending: List<AttachmentRef>): ContextUsage {
+        val sendable = ArrayList<ChatMessage>()
+        if (conv != null) for (m in conv.messages) if (PromptBuilder.sendable(m)) sendable.add(m)
+        val budget = attachBudget(s)
+        val pendingBlock = if (pending.isEmpty()) "" else {
+            val items = ArrayList<AttachmentPrompt.Item>()
+            for (a in pending) items.add(AttachmentPrompt.Item(a.name, a.kind, a.text, a.totalChars))
+            AttachmentPrompt.build(items, budget, TokenEstimator.counter)
+        }
+        return ContextUsage.compute(
+            format(s.template()), s.systemPrompt, extraSystem(s), conv?.summary ?: "",
+            turns(sendable, budget), pendingBlock, pendingText, s.contextTokens, s.maxNewTokens, TokenEstimator.counter
+        )
+    }
+}

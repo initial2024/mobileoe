@@ -1,0 +1,261 @@
+# Build APK: static checks, debug APK, Kotlin tests and lint.
+# How to trigger it and where to download the APK on a phone: docs/CI.md
+#
+# Two independent jobs run in parallel:
+#   static  fast Python / Java checks (seconds). A failure turns the run red but does not stop the APK.
+#   build   debug APK -> artifact "MobileMoEChat-debug-run<run number>-<sha>.apk" (a plain APK, no zip).
+name: Build APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      with_pyodide:
+        description: "打包 Pyodide（让 Python 代码块能运行；APK 会变大）"
+        type: boolean
+        default: true
+  push:
+    branches: [main, master]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  pull_request:
+    branches: [main, master]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+
+permissions:
+  contents: read
+
+# A newer push / run on the same ref replaces the one still running.
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash   # = bash -eo pipefail, so `gradle ... | tee` keeps gradle's exit code
+
+env:
+  GRADLE_VERSION: "8.9"       # the repo has no gradle-wrapper.jar, so setup-gradle installs this one
+  PYODIDE_VERSION: "v0.26.4"  # keep in sync with release.yml and app/src/main/assets/pyodide/README.txt
+
+jobs:
+  static:
+    name: "静态检查"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: "取代码"
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: "装 JDK 17（Java 辅助类自测要用）"
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: "运行全部检查"
+        run: |
+          mkdir -p ci-out
+          fail=0
+          failed_logs=""
+          summary() { cat >> "$GITHUB_STEP_SUMMARY"; }
+          { echo "### 静态检查"; echo; echo "| 检查 | 结果 |"; echo "|---|---|"; } | summary
+
+          run_check() {  # run_check <title> <logfile> <command...>
+            local title="$1" log="$2" rc=0
+            shift 2
+            echo "::group::$title"
+            "$@" > "$log" 2>&1 || rc=$?
+            cat "$log"
+            echo "::endgroup::"
+            if [ "$rc" -eq 0 ]; then
+              echo "| $title | ✅ 通过 |" | summary
+            else
+              echo "| $title | ❌ 失败（退出码 $rc） |" | summary
+              fail=1
+              failed_logs="$failed_logs $log"
+            fi
+          }
+
+          run_check "源码导入完整性" ci-out/static-import.log python3 tools/check_import.py
+          run_check "verify_static.py" ci-out/static-verify.log python3 tools/verify_static.py
+          run_check "StreamParser 原型测试" ci-out/static-proto.log python3 tools/proto/test_stream_parser.py
+          run_check "Java 辅助类自测" ci-out/static-selftest.log sh tools/selftest/run.sh
+          run_check "Java 功能自测" ci-out/static-features.log sh tools/selftest/run-features.sh
+          run_check "编译风险检查" ci-out/static-compile-risks.log python3 tools/verify_compile_risks.py
+          run_check "CI 脚本自测" ci-out/static-ci-tools.log python3 tools/ci/selftest.py
+          run_check "工作流文件检查" ci-out/static-workflows.log python3 tools/ci/check_workflows.py
+
+          if [ "$fail" -ne 0 ]; then
+            for f in $failed_logs; do
+              { echo; echo "<details open><summary>$f（末尾 40 行）</summary>"; echo; echo '```text'; tail -n 40 "$f"; echo '```'; echo; echo "</details>"; } | summary
+            done
+          fi
+          exit "$fail"
+
+      - name: "失败时上传检查日志"
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: MobileMoEChat-static-logs-run${{ github.run_number }}
+          path: ci-out/
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
+
+  build:
+    name: "构建 debug APK"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: "取代码（全部历史，用来算 versionCode）"
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: "装 JDK 17"
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: "准备 Android SDK"
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+
+      # cache-provider "basic" = the open-source cache (~/.gradle/caches). The default "enhanced" one is a
+      # proprietary component with its own terms of use; the basic one is plenty for this project.
+      - name: "准备 Gradle（带缓存）"
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+          cache-provider: basic
+
+      - name: "恢复 Pyodide 缓存"
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.with_pyodide }}
+        uses: actions/cache@v5
+        with:
+          path: ci-cache/pyodide
+          key: pyodide-${{ env.PYODIDE_VERSION }}
+
+      - name: "准备 Pyodide（缓存没命中才下载，失败不影响构建）"
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.with_pyodide }}
+        run: bash tools/ci/fetch_pyodide.sh "$PYODIDE_VERSION"
+
+      # versionCode = number of commits, so a later build always upgrades an earlier one. app/build.gradle.kts
+      # ignores the property until docs/CI.md section 8 is applied; passing it now is harmless.
+      - name: "计算 versionCode"
+        id: ver
+        run: echo "code=$(git rev-list --count HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: "构建 debug APK"
+        id: assemble
+        env:
+          VERSION_CODE: ${{ steps.ver.outputs.code }}
+        run: |
+          mkdir -p ci-out
+          gradle :app:assembleDebug --console=plain -Pmoe.versionCode="$VERSION_CODE" 2>&1 | tee ci-out/build.log
+
+      - name: "整理 APK（文件名带运行号）"
+        id: apk
+        env:
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          shopt -s nullglob
+          files=(app/build/outputs/apk/debug/*.apk)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error title=没找到 APK::app/build/outputs/apk/debug/ 下没有 .apk"
+            exit 1
+          fi
+          name="MobileMoEChat-debug-run${GITHUB_RUN_NUMBER}-${COMMIT_SHA::7}.apk"
+          cp "${files[0]}" "ci-out/$name"
+          python3 tools/check_candidate_apk.py "ci-out/$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "已生成 ci-out/$name"
+
+      - name: "APK 信息（写进运行摘要）"
+        continue-on-error: true
+        env:
+          APK_NAME: ${{ steps.apk.outputs.name }}
+        run: |
+          {
+            echo "### ✅ debug APK 已生成（运行号 #${GITHUB_RUN_NUMBER}）"
+            echo
+            echo "下载：滚到本页最底部的 **Artifacts**，点 \`$APK_NAME\`（直接就是 APK，不用解压；需要登录 GitHub）。"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          python3 tools/ci/ci_report.py apk-info "ci-out/$APK_NAME" \
+            --ci-keystore keystore/mobilemoe-ci.jks --out ci-out/apk-info.md
+          cat ci-out/apk-info.md >> "$GITHUB_STEP_SUMMARY"
+
+      # upload-artifact v7 "archive: false" stores the single file as-is: the artifact name is the file name
+      # (so it carries the run number) and a phone can download it without unzipping.
+      - name: "上传 APK（直接下载）"
+        id: up_direct
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          path: ci-out/${{ steps.apk.outputs.name }}
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
+      - name: "上传 APK（备用：zip 包）"
+        if: ${{ steps.up_direct.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: MobileMoEChat-debug-run${{ github.run_number }}
+          path: ci-out/${{ steps.apk.outputs.name }}
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
+      - name: "Kotlin 单元测试和 lint"
+        id: unit
+        run: gradle :app:testDebugUnitTest :app:lintDebug --console=plain --continue 2>&1 | tee ci-out/unit-tests.log
+
+      - name: "摘要：编译错误"
+        if: ${{ failure() && steps.assemble.outcome == 'failure' }}
+        continue-on-error: true
+        run: |
+          python3 tools/ci/ci_report.py errors ci-out/build.log \
+            --root "$GITHUB_WORKSPACE" --annotate --out ci-out/build-errors.md
+          cat ci-out/build-errors.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "摘要：单元测试"
+        if: ${{ always() && (steps.unit.outcome == 'success' || steps.unit.outcome == 'failure') }}
+        continue-on-error: true
+        env:
+          UNIT_OUTCOME: ${{ steps.unit.outcome }}
+        run: |
+          python3 tools/ci/ci_report.py tests app/build/test-results --out ci-out/unit-tests.md
+          cat ci-out/unit-tests.md >> "$GITHUB_STEP_SUMMARY"
+          # No result files at all = the tests did not even compile: show why.
+          if [ "$UNIT_OUTCOME" = "failure" ] && [ -z "$(find app/build/test-results -name 'TEST-*.xml' 2>/dev/null | head -n 1)" ]; then
+            python3 tools/ci/ci_report.py errors ci-out/unit-tests.log \
+              --root "$GITHUB_WORKSPACE" --title "单元测试没能跑起来" --out ci-out/unit-errors.md
+            cat ci-out/unit-errors.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: "失败时上传报告（日志 + Gradle / 测试报告）"
+        if: ${{ failure() || steps.unit.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: MobileMoEChat-reports-run${{ github.run_number }}
+          path: |
+            ci-out/*.log
+            ci-out/*.md
+            app/build/reports/
+            app/build/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
