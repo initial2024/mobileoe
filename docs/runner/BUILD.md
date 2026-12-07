@@ -1,6 +1,6 @@
 # MobileMoE ARM64 CPU runner
 
-Bundled source candidate SHA-256 is recorded in [SHA256SUMS](SHA256SUMS). The handoff records ExecuTorch revision `4776f71b6f0daa5dfc7d758d5836fc1cc0d40154`, which is upstream tag `v1.6.0`. The Android PIE requests `/system/bin/linker64`. The embedded symbols and diagnostics contain the torchao INT4 linear operator, the optimized MoE op and its NEON dot-product check, and PCRE2. All three ELF `PT_LOAD` segments use 16 KiB alignment. These observations are static. Runtime registration, source-to-binary reproducibility and device behavior still need verification.
+The rebuilt Android runner SHA-256 is recorded in [SHA256SUMS](SHA256SUMS). The build uses ExecuTorch revision `4776f71b6f0daa5dfc7d758d5836fc1cc0d40154`, which is upstream tag `v1.6.0`. The Android PIE requests `/system/bin/linker64`. The embedded symbols and diagnostics contain the torchao INT4 linear operator, the optimized MoE op and its NEON dot-product check, and PCRE2. All three ELF `PT_LOAD` segments use 16 KiB alignment. These observations are static. The UTF-8 patch was exercised with a host callback test using one-byte pieces of CJK and emoji. Android execution with official weights and any performance change still need repeat device validation.
 
 ## Rebuild from the upstream revision
 
@@ -14,6 +14,7 @@ pip install executorch==1.6.0 cmake==3.31.10
 git clone --branch v1.6.0 --recursive https://github.com/pytorch/executorch.git
 cd executorch
 test "$(git rev-parse HEAD)" = 4776f71b6f0daa5dfc7d758d5836fc1cc0d40154
+git apply /path/to/mobilemoe/docs/runner/preserve-utf8-token-bytes.patch
 export ANDROID_NDK=/absolute/path/to/android-ndk-r28c
 torch_cmake="$(python -c 'import torch; print(torch.utils.cmake_prefix_path)')"
 torch_library="$(python -c 'import pathlib, torch; print(pathlib.Path(torch.__file__).parent / "lib/libtorch.so")')"
@@ -42,7 +43,7 @@ sha256sum cmake-out-android/examples/models/llama/llama_main
 readelf -Wl cmake-out-android/examples/models/llama/llama_main
 ```
 
-The CMake flags were checked against Meta's PTE model card and the upstream revision. Keep the existing runner unless the official ARM64 weight test finds a concrete problem. The command above describes the upstream recipe and may produce a different hash. Any replacement requires its own provenance notes, component inventory, package hash and device evidence.
+The CMake flags were checked against Meta's PTE model card and the upstream revision. The patch allows UTF-8 high bytes to reach the app parser when the tokenizer emits them one at a time. The original routine dropped such bytes as nonprintable. The resulting Android ARM64 PIE uses NDK r28c, API 23, and three 16 KiB-aligned load segments. It is built from the same kernel configuration. The previous candidate remains useful as a device baseline.
 
 ## Device order
 

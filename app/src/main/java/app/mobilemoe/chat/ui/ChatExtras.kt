@@ -13,10 +13,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -126,7 +131,9 @@ internal fun AttachButton(enabled: Boolean) {
         manager.add(it)
     }
     Box {
-        TextButton(enabled = enabled, onClick = { expanded = true }) { Text("附件") }
+        IconButton(enabled = enabled, onClick = { expanded = true }) {
+            Icon(Icons.Filled.Add, contentDescription = "添加附件")
+        }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             DropdownMenuItem(text = { Text("文件") }, onClick = {
                 expanded = false
@@ -147,6 +154,7 @@ internal fun AttachButton(enabled: Boolean) {
 @Composable
 internal fun AttachmentBar(items: List<PendingAttachment>, onRemove: (Long) -> Unit) {
     if (items.isEmpty()) return
+    var preview by remember { mutableStateOf<PendingAttachment?>(null) }
     Column(Modifier.padding(horizontal = 12.dp)) {
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             for (item in items) {
@@ -165,8 +173,12 @@ internal fun AttachmentBar(items: List<PendingAttachment>, onRemove: (Long) -> U
                     shape = MaterialTheme.shapes.medium
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("${item.name.take(24)} · $label",
-                            modifier = Modifier.padding(start = 10.dp), maxLines = 1)
+                        if (item.state == AttachState.READY) {
+                            TextButton(onClick = { preview = item }) { Text("${item.name.take(24)} · $label") }
+                        } else {
+                            Text("${item.name.take(24)} · $label",
+                                modifier = Modifier.padding(start = 10.dp), maxLines = 1)
+                        }
                         TextButton(onClick = { onRemove(item.id) }) {
                             Text(if (item.state == AttachState.LOADING) "取消" else "移除")
                         }
@@ -178,19 +190,55 @@ internal fun AttachmentBar(items: List<PendingAttachment>, onRemove: (Long) -> U
         if (failure != null) Text("${failure.name} · ${failure.message}", color = MaterialTheme.colorScheme.error,
             maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
     }
+    preview?.let { item ->
+        AttachmentTextPreview(item.name, item.text) { preview = null }
+    }
 }
 
 @Composable
 internal fun AttachmentChips(list: List<AttachmentRef>) {
     if (list.isEmpty()) return
+    var preview by remember { mutableStateOf<AttachmentRef?>(null) }
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         for (attachment in list) {
-            Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = MaterialTheme.shapes.small) {
+            Surface(
+                modifier = Modifier.clickable { preview = attachment },
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shape = MaterialTheme.shapes.small
+            ) {
                 Text("${attachment.name.take(36)} · ${attachment.totalChars} 字",
                     Modifier.padding(horizontal = 8.dp, vertical = 5.dp), style = MaterialTheme.typography.labelSmall)
             }
         }
     }
+    preview?.let { item ->
+        AttachmentTextPreview(item.name, item.text) { preview = null }
+    }
+}
+
+@Composable
+private fun AttachmentTextPreview(name: String, extractedText: String, onDismiss: () -> Unit) {
+    val previewLimit = 12000
+    val preview = remember(extractedText) {
+        if (extractedText.length <= previewLimit) extractedText
+        else extractedText.take(previewLimit).trimEnd { it.isHighSurrogate() }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("附件提取文本") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(name, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (preview.length < extractedText.length) {
+                    Text("预览前 ${preview.length} 字", style = MaterialTheme.typography.labelSmall)
+                }
+                SelectionContainer {
+                    Text(preview, Modifier.heightIn(max = 340.dp).verticalScroll(rememberScrollState()))
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } }
+    )
 }
 
 @Composable

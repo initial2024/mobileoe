@@ -59,8 +59,11 @@ object ContextHelper {
             for (a in pending) items.add(AttachmentPrompt.Item(a.name, a.kind, a.text, a.totalChars))
             AttachmentPrompt.build(items, budget, TokenEstimator.counter)
         }
+        val evidence = if (pending.isNotEmpty() || sendable.any { it.role == Role.USER && it.attachments.isNotEmpty() }) {
+            PromptBuilder.ATTACHMENT_EVIDENCE
+        } else ""
         return ContextUsage.compute(
-            format(s.template()), s.systemPrompt, extraSystem(s), conv?.summary ?: "",
+            format(s.template()), s.systemPrompt, PromptBuilder.composeSystem(extraSystem(s), evidence), conv?.summary ?: "",
             turns(sendable, budget), pendingBlock, pendingText, s.contextTokens, s.maxNewTokens, TokenEstimator.counter
         )
     }

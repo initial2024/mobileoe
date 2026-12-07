@@ -69,6 +69,20 @@ class BenchmarkTest {
     }
 
     @Test
+    fun recommendationFavorsFewerThreadsOnlyForComparableSuccessfulRuns() {
+        fun measured(threads: Int, seconds: Double) =
+            BenchmarkMath.summarize(spec.copy(threads = threads), List(3) {
+                good(100.0, 60.0).copy(totalSec = seconds, firstTextSec = 0.8)
+            })
+        val four = measured(4, 1.62)
+        val six = measured(6, 1.60)
+        assertEquals(4, BenchmarkMath.recommendedThreads(listOf(four, six)))
+        assertEquals(0.8, six.firstTextSec ?: 0.0, 1e-9)
+        assertEquals(null, BenchmarkMath.recommendedThreads(listOf(four, six.copy(promptTokens = 512))))
+        assertEquals(null, BenchmarkMath.recommendedThreads(listOf(four, six.copy(okRuns = 2))))
+    }
+
+    @Test
     fun fillerHasRoughlyTheRequestedSize() {
         val f = BenchmarkPrompt.filler(10)
         assertTrue(f.length in 36..40)
@@ -85,7 +99,7 @@ class BenchmarkTest {
         assertTrue(text.contains("设备：Pixel 9"))
         assertTrue(text.contains("prefill 123.5 tok/s"))
         assertTrue(text.contains("decode  9.9 tok/s"))
-        assertTrue(text.contains("首字    0.46 s"))
+        assertTrue(text.contains("引擎首字 0.46 s"))
         assertTrue(text.contains("失败：没有拿到统计行"))
     }
 }

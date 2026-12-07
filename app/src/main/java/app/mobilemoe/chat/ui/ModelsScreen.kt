@@ -149,30 +149,36 @@ fun ModelsScreen(onBack: () -> Unit) {
                 )
             }
 
-            SectionTitle("导入模型")
-            Text(
-                "模型文件夹需要包含 model.pte、tokenizer.json、tokenizer_config.json（special_tokens_map.json 可选）。" +
-                    "「导入」会把文件复制进应用私有存储（导入前会检查剩余空间）；「引用原文件夹」不占额外空间，但需要「所有文件访问权限」。",
-                style = MaterialTheme.typography.bodyMedium
-            )
-            Button(
-                onClick = { treeLauncher.launch(null) },
-                modifier = Modifier.fillMaxWidth(),
-                enabled = importState !is ImportState.Running
-            ) { Text("从文件夹导入（推荐）") }
             OutlinedButton(
-                onClick = { filesLauncher.launch(arrayOf("*/*")) },
-                modifier = Modifier.fillMaxWidth(),
-                enabled = importState !is ImportState.Running
-            ) { Text("多选文件导入") }
-            if (app.models.canLinkInPlace()) {
-                OutlinedButton(
-                    onClick = {
-                        if (app.models.hasAllFilesAccess()) linkLauncher.launch(null) else showAccessDialog = true
-                    },
+                onClick = { Nav.go(Screen.BENCHMARK) },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("性能测试") }
+
+            Foldout("手动导入模型") {
+                Text(
+                    "模型文件夹需要包含 model.pte、tokenizer.json、tokenizer_config.json（special_tokens_map.json 可选）。" +
+                        "「导入」会把文件复制进应用私有存储（导入前会检查剩余空间）；「引用原文件夹」不占额外空间，但需要「所有文件访问权限」。",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Button(
+                    onClick = { treeLauncher.launch(null) },
                     modifier = Modifier.fillMaxWidth(),
                     enabled = importState !is ImportState.Running
-                ) { Text("引用原文件夹（不复制，需「所有文件访问权限」）") }
+                ) { Text("从文件夹导入（推荐）") }
+                OutlinedButton(
+                    onClick = { filesLauncher.launch(arrayOf("*/*")) },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = importState !is ImportState.Running
+                ) { Text("多选文件导入") }
+                if (app.models.canLinkInPlace()) {
+                    OutlinedButton(
+                        onClick = {
+                            if (app.models.hasAllFilesAccess()) linkLauncher.launch(null) else showAccessDialog = true
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = importState !is ImportState.Running
+                    ) { Text("引用原文件夹（不复制，需「所有文件访问权限」）") }
+                }
             }
 
             when (val st = importState) {
@@ -231,79 +237,67 @@ fun ModelsScreen(onBack: () -> Unit) {
                 }
             }
 
-            if (adbDir != null) {
+            Foldout("设备与引擎诊断") {
                 Text(
-                    "也可以用 adb 直接推送（读取时会自动识别）：",
-                    style = MaterialTheme.typography.bodyMedium
+                    text = if (engineProblem == null) {
+                        "libllama_main.so（ExecuTorch llama_main，arm64）已就位。"
+                    } else {
+                        engineProblem
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (engineProblem == null) {
+                        MaterialTheme.colorScheme.onSurface
+                    } else {
+                        MaterialTheme.colorScheme.error
+                    }
                 )
-                SelectionContainer {
-                    Text(
-                        "adb push mobilemoe-s-pte \"$adbDir/\"",
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp
-                    )
-                }
                 Text(
-                    "（外部存储里的模型首次加载会慢一些，建议用上面的导入放进内部存储。）",
-                    style = MaterialTheme.typography.labelSmall,
+                    "设备：${Build.MANUFACTURER} ${Build.MODEL} · ${Build.SUPPORTED_ABIS.firstOrNull() ?: "?"} · " +
+                        "RAM ${formatBytes(totalRam)} · Android ${Build.VERSION.RELEASE}",
+                    style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-            }
-
-            SectionTitle("推理引擎")
-            Text(
-                text = if (engineProblem == null) {
-                    "libllama_main.so（ExecuTorch llama_main，arm64）已就位。"
-                } else {
-                    engineProblem
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (engineProblem == null) {
-                    MaterialTheme.colorScheme.onSurface
-                } else {
-                    MaterialTheme.colorScheme.error
-                }
-            )
-            Text(
-                "设备：${Build.MANUFACTURER} ${Build.MODEL} · ${Build.SUPPORTED_ABIS.firstOrNull() ?: "?"} · " +
-                    "RAM ${formatBytes(totalRam)} · Android ${Build.VERSION.RELEASE}",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            OutlinedButton(
-                onClick = {
-                    selfTesting = true
-                    scope.launch {
-                        val engineText = app.engine.selfTest()
-                        val active = models.firstOrNull { it.id == settings.activeModel }
-                        val pre = withContext(Dispatchers.IO) {
-                            PreflightCheck.fullText(PreflightCheck.run(context, active, active?.tokenizerPath))
+                OutlinedButton(
+                    onClick = {
+                        selfTesting = true
+                        scope.launch {
+                            val engineText = app.engine.selfTest()
+                            val active = models.firstOrNull { it.id == settings.activeModel }
+                            val pre = withContext(Dispatchers.IO) {
+                                PreflightCheck.fullText(PreflightCheck.run(context, active, active?.tokenizerPath))
+                            }
+                            selfTestText = engineText + "\n\n—— 运行前检查（CPU / 模型 / 分词器）——\n" + pre
+                            selfTesting = false
                         }
-                        selfTestText = engineText + "\n\n—— 运行前检查（CPU / 模型 / 分词器）——\n" + pre
-                        selfTesting = false
+                    },
+                    enabled = !selfTesting,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (selfTesting) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
                     }
-                },
-                enabled = !selfTesting,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                if (selfTesting) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(8.dp))
+                    Text("运行自检（引擎 + CPU + 当前模型）")
                 }
-                Text("运行自检（引擎 + CPU + 当前模型）")
+                if (adbDir != null) {
+                    Text(
+                        "也可以用 adb 直接推送（读取时会自动识别）：",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    SelectionContainer {
+                        Text(
+                            "adb push mobilemoe-s-pte \"$adbDir/\"",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Text(
+                        "（外部存储里的模型首次加载会慢一些，建议用上面的导入放进内部存储。）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
-            OutlinedButton(
-                onClick = { Nav.go(Screen.BENCHMARK) },
-                modifier = Modifier.fillMaxWidth()
-            ) { Text("性能测试（prefill / decode 速度）") }
-
-            SectionTitle("从哪里获得模型")
-            Text(
-                "在 Hugging Face 搜索 facebook/MobileMoE-S-PTE（或 M / L），同意许可后下载其中的 " +
-                    "mobilemoe-s-pte/ 文件夹（model.pte + tokenizer 文件）。模型采用 FAIR Noncommercial " +
-                    "Research License，仅限非商业研究用途。",
-                style = MaterialTheme.typography.bodyMedium
-            )
         }
     }
 

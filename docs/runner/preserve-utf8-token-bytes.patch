@@ -1,0 +1,17 @@
+diff --git a/extension/llm/runner/util.h b/extension/llm/runner/util.h
+index b45f1b5..a0ad61d 100644
+--- a/extension/llm/runner/util.h
++++ b/extension/llm/runner/util.h
+@@ -76,8 +76,10 @@ ET_EXPERIMENTAL void inline safe_printf(const char* piece) {
+   }
+   if (piece[1] == '\0') {
+     unsigned char byte_val = piece[0];
+-    if (!(isprint(byte_val) || isspace(byte_val))) {
+-      return; // bad byte, don't print it
++    // For byte-level tokenizers, a single high byte can be part of a valid
++    // UTF-8 character completed by later callbacks. Let the reader join it.
++    if (byte_val < 0x80 && !(isprint(byte_val) || isspace(byte_val))) {
++      return; // nonprinting ASCII control character
+     }
+   }
+   printf("%s", piece);

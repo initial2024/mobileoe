@@ -39,6 +39,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mobilemoe.chat.data.formatBytes
 import app.mobilemoe.chat.engine.BenchState
 import app.mobilemoe.chat.engine.BenchSummary
+import app.mobilemoe.chat.engine.BenchmarkMath
 import app.mobilemoe.chat.engine.BenchmarkPlans
 import app.mobilemoe.chat.engine.BenchmarkReport
 import app.mobilemoe.chat.engine.BenchmarkRunner
@@ -64,6 +65,7 @@ fun BenchmarkScreen(onBack: () -> Unit) {
 
     var planId by rememberSaveable { mutableStateOf("quick") }
     var iterations by rememberSaveable { mutableStateOf(3) }
+    var scanPromptTokens by rememberSaveable { mutableStateOf(64) }
     var threads by rememberSaveable { mutableStateOf(if (settings.cpuThreads > 0) settings.cpuThreads else 4) }
 
     DisposableEffect(Unit) { onDispose { runner.cancel() } }
@@ -71,7 +73,7 @@ fun BenchmarkScreen(onBack: () -> Unit) {
     val plan = when (planId) {
         "quick" -> BenchmarkPlans.quick(threads)
         "standard" -> BenchmarkPlans.standard(threads)
-        else -> BenchmarkPlans.threadSweep(cores)
+        else -> BenchmarkPlans.threadSweep(cores, scanPromptTokens)
     }
     val deviceLine = remember {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -102,38 +104,46 @@ fun BenchmarkScreen(onBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                "用当前模型在本机跑固定长度的提示词，测 prefill（读提示词）和 decode（逐字生成）的速度，以及首字时间。" +
-                    "测试时请保持充电、不要同时用手机做别的事；机身发热会让后面的结果偏低。",
-                style = MaterialTheme.typography.bodyMedium
-            )
-            Text(
                 "模型：" + (model?.name ?: "未选择模型（先去「模型管理」选一个）"),
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Bold
             )
 
-            SectionTitle("测什么")
-            ChoiceChips(
-                options = listOf("quick" to "快速（1 项）", "standard" to "标准（3 项）", "threads" to "线程扫描"),
-                selected = planId
-            ) { v -> planId = v }
-            Text(
-                "将测：" + plan.joinToString("；") { it.label },
-                style = MaterialTheme.typography.labelMedium,
-                color = cs.onSurfaceVariant
-            )
-            if (planId != "threads") {
-                Text("CPU 线程数", style = MaterialTheme.typography.bodyMedium)
-                ChoiceChips(
-                    options = listOf(2 to "2", 3 to "3", 4 to "4", 6 to "6", 8 to "8"),
-                    selected = threads
-                ) { v -> threads = v }
+            val planLabel = when (planId) {
+                "quick" -> "快速 · $threads 线程"
+                "standard" -> "标准 · $threads 线程"
+                else -> "线程扫描 · 约 $scanPromptTokens 输入 tok"
             }
-            Text("每项重复次数（≥3 次时丢掉第 1 次再取中位数）", style = MaterialTheme.typography.bodyMedium)
-            ChoiceChips(
-                options = listOf(1 to "1 次", 3 to "3 次", 5 to "5 次"),
-                selected = iterations
-            ) { v -> iterations = v }
+            Text("$planLabel · 每项 $iterations 次", style = MaterialTheme.typography.labelMedium)
+
+            Foldout("测试设置") {
+                Text("线程对比请保持相同充电状态。", style = MaterialTheme.typography.labelSmall)
+                ChoiceChips(
+                    options = listOf("quick" to "快速（1 项）", "standard" to "标准（3 项）", "threads" to "线程扫描"),
+                    selected = planId
+                ) { v -> planId = v }
+                Text(
+                    "将测：" + plan.joinToString("；") { it.label },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = cs.onSurfaceVariant
+                )
+                if (planId != "threads") {
+                    Text("CPU 线程数", style = MaterialTheme.typography.bodyMedium)
+                    ChoiceChips(
+                        options = listOf(2 to "2", 3 to "3", 4 to "4", 6 to "6", 8 to "8"),
+                        selected = threads
+                    ) { v -> threads = v }
+                } else {
+                    Text("线程扫描输入长度", style = MaterialTheme.typography.bodyMedium)
+                    ChoiceChips(options = listOf(64 to "短提示词", 512 to "中等提示词"),
+                        selected = scanPromptTokens) { v -> scanPromptTokens = v }
+                }
+                Text("每项重复次数（≥3 次时丢掉第 1 次再取中位数）", style = MaterialTheme.typography.bodyMedium)
+                ChoiceChips(
+                    options = listOf(1 to "1 次", 3 to "3 次", 5 to "5 次"),
+                    selected = iterations
+                ) { v -> iterations = v }
+            }
 
             Button(
                 onClick = {
@@ -179,8 +189,22 @@ fun BenchmarkScreen(onBack: () -> Unit) {
                 }
             }
 
-            for (s in summaries) {
-                SummaryCard(s)
+            val recommended = if ((state as? BenchState.Finished)?.cancelled == false) {
+                BenchmarkMath.recommendedThreads(summaries)
+            } else null
+            if (recommended != null) {
+                Text("这组测试建议 $recommended 线程。总耗时在最快结果的 3% 以内时，优先选较少的线程。",
+                    style = MaterialTheme.typography.bodySmall)
+                OutlinedButton(onClick = { app.settings.update { it.copy(cpuThreads = recommended) } }) {
+                    Text(if (settings.cpuThreads == recommended) "聊天已使用 $recommended 线程" else "应用到聊天",
+                        style = MaterialTheme.typography.labelLarge)
+                }
+            }
+
+            if (summaries.map { it.spec.threads }.distinct().size > 1) {
+                SweepTable(summaries)
+            } else {
+                for (s in summaries) SummaryCard(s)
             }
 
             if (summaries.isNotEmpty()) {
@@ -205,7 +229,7 @@ private fun SummaryCard(s: BenchSummary) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                s.spec.label + " · 线程 " + s.spec.threads,
+                if (s.spec.label.startsWith("线程 ")) s.spec.label else s.spec.label + " · 线程 " + s.spec.threads,
                 style = MaterialTheme.typography.titleSmall
             )
             if (s.okRuns == 0) {
@@ -214,9 +238,10 @@ private fun SummaryCard(s: BenchSummary) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Metric(BenchmarkReport.fmt1(s.prefillTps), "prefill tok/s")
                     Metric(BenchmarkReport.fmt1(s.decodeTps), "decode tok/s")
-                    Metric(BenchmarkReport.fmt2(s.ttftSec), "首字 s")
+                    Metric(BenchmarkReport.fmt2(s.ttftSec), "引擎首字 s")
                 }
                 Text(
+                    (s.firstTextSec?.let { "首段到达 " + BenchmarkReport.fmt2(it) + " s · " } ?: "") +
                     "提示词 " + s.promptTokens + " tok · 生成 " + s.generatedTokens + " tok · 最快 decode " +
                         BenchmarkReport.fmt1(s.bestDecodeTps) + " · 成功 " + s.okRuns + "/" + s.runs,
                     style = MaterialTheme.typography.labelSmall,
@@ -232,5 +257,36 @@ private fun Metric(value: String, label: String) {
     Column {
         Text(value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
         Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun SweepTable(summaries: List<BenchSummary>) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            SweepRow("线程", "预填 tok/s", "生成 tok/s", "引擎首字")
+            for (s in summaries) {
+                if (s.okRuns == 0) {
+                    Text("${s.spec.threads} 线程 · ${s.error ?: "测量失败"}",
+                        color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                } else {
+                    SweepRow(s.spec.threads.toString(), BenchmarkReport.fmt1(s.prefillTps),
+                        BenchmarkReport.fmt1(s.decodeTps), BenchmarkReport.fmt2(s.ttftSec) + " s")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SweepRow(threads: String, prefill: String, decode: String, firstToken: String) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Text(threads, Modifier.weight(0.65f), style = MaterialTheme.typography.bodySmall)
+        Text(prefill, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+        Text(decode, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+        Text(firstToken, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
     }
 }

@@ -2,6 +2,7 @@ package app.mobilemoe.chat.engine
 
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import app.mobilemoe.chat.data.GenStats
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -109,6 +110,7 @@ class RunnerEngine(private val context: Context) {
                 return@withContext GenerateResult(null, -1, false, problem, "", false)
             }
 
+            val requestStarted = SystemClock.elapsedRealtimeNanos()
             _running.value = true
             var promptFile: File? = null
             try {
@@ -168,6 +170,15 @@ class RunnerEngine(private val context: Context) {
                 val killedByUs = AtomicBoolean(false)
                 var watchdogStarted = false
                 var sawOutput = false
+                var firstTextSec: Double? = null
+                fun publish(text: String) {
+                    if (text.isEmpty()) return
+                    if (!sawOutput) {
+                        sawOutput = true
+                        firstTextSec = (SystemClock.elapsedRealtimeNanos() - requestStarted) / 1_000_000_000.0
+                    }
+                    onDelta(text)
+                }
                 val buf = ByteArray(8192)
                 val head = ByteArrayOutputStream()
                 try {
@@ -176,11 +187,7 @@ class RunnerEngine(private val context: Context) {
                         val n = input.read(buf)
                         if (n < 0) break
                         if (head.size() < HEAD_BYTES) head.write(buf, 0, minOf(n, HEAD_BYTES - head.size()))
-                        val delta = parser.feed(buf, n)
-                        if (delta.isNotEmpty()) {
-                            sawOutput = true
-                            onDelta(delta)
-                        }
+                        publish(parser.feed(buf, n))
                         if (parser.stopped && !watchdogStarted) {
                             watchdogStarted = true
                             // After the EOS token the runner exits on its own; if the stop sequence
@@ -202,11 +209,7 @@ class RunnerEngine(private val context: Context) {
                     // pipe closed by destroy()
                 }
 
-                val tail = parser.finish()
-                if (tail.isNotEmpty()) {
-                    sawOutput = true
-                    onDelta(tail)
-                }
+                publish(parser.finish())
 
                 val exit = try {
                     proc.waitFor()
@@ -227,6 +230,7 @@ class RunnerEngine(private val context: Context) {
                         stderrTail = (stderrTail + "\n" + fb.errors.joinToString("\n")).trim()
                     }
                 }
+                stats = stats?.copy(firstTextSec = firstTextSec)
                 var error: String? = null
                 if (!cancelled && ((!killedByUs.get() && exit != 0) || !sawOutput)) {
                     error = explainFailure(exit, stderrTail)
@@ -343,6 +347,9 @@ class RunnerEngine(private val context: Context) {
             .append("   命中停止符：").append(parser.stopSequence ?: "（无）").append('\n')
         sb.append("耗时：").append(System.currentTimeMillis() - startedAtMs).append(" ms\n")
         if (stats != null) {
+            stats.firstTextSec?.let {
+                sb.append("首段文本到达：").append(String.format(Locale.US, "%.3f", it)).append(" s（含启动与加载）\n")
+            }
             sb.append("统计：提示词 ").append(stats.promptTokens).append(" tok，生成 ")
                 .append(stats.generatedTokens).append(" tok，prefill ")
                 .append(String.format(Locale.US, "%.1f", stats.prefillTps)).append(" tok/s，decode ")

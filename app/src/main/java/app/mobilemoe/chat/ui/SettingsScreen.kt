@@ -120,164 +120,172 @@ fun SettingsScreen(onBack: () -> Unit) {
                 color = cs.onSurfaceVariant
             )
 
-            SectionTitle("系统提示词")
-            OutlinedTextField(
-                value = s.systemPrompt,
-                onValueChange = { v -> app.settings.update { it.copy(systemPrompt = v) } },
-                modifier = Modifier.fillMaxWidth(),
-                placeholder = { Text("留空 = 不发送 system 消息（与官方示例一致）") },
-                minLines = 2,
-                maxLines = 6
-            )
-
-            SectionTitle("聊天模板")
-            Text(
-                "llama_main 不会自动套用聊天模板，这里决定怎样把对话拼成提示词。" +
-                    "默认是模型卡里的官方单轮格式；多轮和 system 轮按同样的 header/eot 规则推断。",
-                style = MaterialTheme.typography.bodySmall,
-                color = cs.onSurfaceVariant
-            )
-            for (p in TemplatePresets.all) {
-                RadioRow(label = p.label, selected = s.templateId == p.id) {
-                    app.settings.update { it.copy(templateId = p.id) }
-                }
-            }
-            RadioRow(label = "自定义", selected = s.templateId == TemplatePresets.CUSTOM_ID) {
-                app.settings.update { it.copy(templateId = TemplatePresets.CUSTOM_ID) }
+            Foldout("系统提示词") {
+                OutlinedTextField(
+                    value = s.systemPrompt,
+                    onValueChange = { v -> app.settings.update { it.copy(systemPrompt = v) } },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("留空 = 不发送 system 消息（与官方示例一致）") },
+                    minLines = 2,
+                    maxLines = 6
+                )
             }
 
-            if (s.templateId == TemplatePresets.CUSTOM_ID) {
-                Text("先载入一个预设，再修改（\\n \\t \\\\ 会被当作转义）：", style = MaterialTheme.typography.labelMedium)
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.horizontalScroll(rememberScrollState())
-                ) {
-                    for (p in TemplatePresets.all) {
-                        TextButton(onClick = {
-                            app.settings.update { it.copy(customTemplate = p.spec) }
-                            presetLoads += 1
-                        }) { Text(p.label) }
-                    }
-                }
-                key(presetLoads) {
-                    val c = s.customTemplate
-                    EscapedField("BOS（提示词开头）", c.bos) { v ->
-                        app.settings.update { it.copy(customTemplate = it.customTemplate.copy(bos = v)) }
-                    }
-                    EscapedField("system 前缀", c.systemPrefix) { v ->
-                        app.settings.update { it.copy(customTemplate = it.customTemplate.copy(systemPrefix = v)) }
-                    }
-                    EscapedField("system 后缀", c.systemSuffix) { v ->
-                        app.settings.update { it.copy(customTemplate = it.customTemplate.copy(systemSuffix = v)) }
-                    }
-                    EscapedField("user 前缀", c.userPrefix) { v ->
-                        app.settings.update { it.copy(customTemplate = it.customTemplate.copy(userPrefix = v)) }
-                    }
-                    EscapedField("user 后缀", c.userSuffix) { v ->
-                        app.settings.update { it.copy(customTemplate = it.customTemplate.copy(userSuffix = v)) }
-                    }
-                    EscapedField("assistant 前缀", c.assistantPrefix) { v ->
-                        app.settings.update { it.copy(customTemplate = it.customTemplate.copy(assistantPrefix = v)) }
-                    }
-                    EscapedField("assistant 后缀", c.assistantSuffix) { v ->
-                        app.settings.update { it.copy(customTemplate = it.customTemplate.copy(assistantSuffix = v)) }
-                    }
-                    EscapedField("生成前缀（接在最后一条 user 之后）", c.generationPrefix) { v ->
-                        app.settings.update { it.copy(customTemplate = it.customTemplate.copy(generationPrefix = v)) }
-                    }
-                    StopsField(c.stops) { v ->
-                        app.settings.update { it.copy(customTemplate = it.customTemplate.copy(stops = v)) }
-                    }
-                }
-            }
-
-            val preview = PromptBuilder.render(
-                s.template(),
-                s.systemPrompt,
-                listOf(ChatMessage(role = Role.USER, content = "Hello!"))
-            )
-            Text("提示词预览（\\n 表示换行）：", style = MaterialTheme.typography.labelMedium)
-            Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = cs.surfaceVariant,
-                modifier = Modifier.fillMaxWidth()
-            ) {
+            Foldout("聊天模板") {
                 Text(
-                    text = Esc.escape(preview),
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(10.dp)
+                    "llama_main 不会自动套用聊天模板，这里决定怎样把对话拼成提示词。" +
+                        "默认是模型卡里的官方单轮格式；多轮和 system 轮按同样的 header/eot 规则推断。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSurfaceVariant
+                )
+                for (p in TemplatePresets.all) {
+                    RadioRow(label = p.label, selected = s.templateId == p.id) {
+                        app.settings.update { it.copy(templateId = p.id) }
+                    }
+                }
+                RadioRow(label = "自定义", selected = s.templateId == TemplatePresets.CUSTOM_ID) {
+                    app.settings.update { it.copy(templateId = TemplatePresets.CUSTOM_ID) }
+                }
+
+                if (s.templateId == TemplatePresets.CUSTOM_ID) {
+                    Text("先载入一个预设，再修改（\\n \\t \\\\ 会被当作转义）：", style = MaterialTheme.typography.labelMedium)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState())
+                    ) {
+                        for (p in TemplatePresets.all) {
+                            TextButton(onClick = {
+                                app.settings.update { it.copy(customTemplate = p.spec) }
+                                presetLoads += 1
+                            }) { Text(p.label) }
+                        }
+                    }
+                    key(presetLoads) {
+                        val c = s.customTemplate
+                        EscapedField("BOS（提示词开头）", c.bos) { v ->
+                            app.settings.update { it.copy(customTemplate = it.customTemplate.copy(bos = v)) }
+                        }
+                        EscapedField("system 前缀", c.systemPrefix) { v ->
+                            app.settings.update { it.copy(customTemplate = it.customTemplate.copy(systemPrefix = v)) }
+                        }
+                        EscapedField("system 后缀", c.systemSuffix) { v ->
+                            app.settings.update { it.copy(customTemplate = it.customTemplate.copy(systemSuffix = v)) }
+                        }
+                        EscapedField("user 前缀", c.userPrefix) { v ->
+                            app.settings.update { it.copy(customTemplate = it.customTemplate.copy(userPrefix = v)) }
+                        }
+                        EscapedField("user 后缀", c.userSuffix) { v ->
+                            app.settings.update { it.copy(customTemplate = it.customTemplate.copy(userSuffix = v)) }
+                        }
+                        EscapedField("assistant 前缀", c.assistantPrefix) { v ->
+                            app.settings.update { it.copy(customTemplate = it.customTemplate.copy(assistantPrefix = v)) }
+                        }
+                        EscapedField("assistant 后缀", c.assistantSuffix) { v ->
+                            app.settings.update { it.copy(customTemplate = it.customTemplate.copy(assistantSuffix = v)) }
+                        }
+                        EscapedField("生成前缀（接在最后一条 user 之后）", c.generationPrefix) { v ->
+                            app.settings.update { it.copy(customTemplate = it.customTemplate.copy(generationPrefix = v)) }
+                        }
+                        StopsField(c.stops) { v ->
+                            app.settings.update { it.copy(customTemplate = it.customTemplate.copy(stops = v)) }
+                        }
+                    }
+                }
+
+                val preview = PromptBuilder.render(
+                    s.template(),
+                    s.systemPrompt,
+                    listOf(ChatMessage(role = Role.USER, content = "Hello!"))
+                )
+                Text("提示词预览（\\n 表示换行）：", style = MaterialTheme.typography.labelMedium)
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = cs.surfaceVariant,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = Esc.escape(preview),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            Foldout("上下文与工具") {
+                FeatureSettingsSection()
+            }
+
+            Foldout("语音") {
+                Text(
+                    "系统识别或朗读可能联网。严格离线时请选择本机识别或 Vosk，并开启「朗读只用离线声音」。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSurfaceVariant
+                )
+                Text("语音语言", style = MaterialTheme.typography.bodyMedium)
+                ChoiceChips(
+                    options = listOf("auto" to "自动", "zh-CN" to "中文", "en-US" to "English"),
+                    selected = s.voiceLang
+                ) { v -> app.settings.update { it.copy(voiceLang = v) } }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("每次回复后自动朗读", modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = s.autoSpeak,
+                        onCheckedChange = { v -> app.settings.update { it.copy(autoSpeak = v) } }
+                    )
+                }
+
+                VoiceModelsPanel()
+            }
+
+            Foldout("代码运行") {
+                Text(
+                    "回复里的 Python / JavaScript / SQL 代码块带有「运行」按钮，在本机执行（SQL 使用内存数据库）并返回结果。Python 和 JavaScript 在沙箱 WebView 中运行（沙箱禁止网络加载；应用的网络权限用于主动下载模型）。\n" +
+                        "JavaScript：可用\n" +
+                        "Python（Pyodide）：" + (if (app.codeRunner.pythonInstalled()) "已安装" else "未安装（见 README「Python 运行时」）"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSurfaceVariant
                 )
             }
 
-            SectionTitle("上下文与工具")
-            FeatureSettingsSection()
+            Foldout("高级") {
+                OutlinedTextField(
+                    value = s.extraArgs,
+                    onValueChange = { v -> app.settings.update { it.copy(extraArgs = v) } },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("额外命令行参数（空格分隔）") },
+                    placeholder = { Text("例如 --warmup=true") },
+                    singleLine = true
+                )
+                Text("--num_bos（在提示词前再加几个 BOS；官方示例不加）", style = MaterialTheme.typography.bodyMedium)
+                ChoiceChips(
+                    options = listOf(0 to "0", 1 to "1"),
+                    selected = s.numBos
+                ) { v -> app.settings.update { it.copy(numBos = v) } }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("在回复下方显示速度统计", modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = s.showStats,
+                        onCheckedChange = { v -> app.settings.update { it.copy(showStats = v) } }
+                    )
+                }
 
-            SectionTitle("语音")
-            Text(
-                "系统识别或朗读可能联网。严格离线时请选择本机识别或 Vosk，并开启「朗读只用离线声音」。",
-                style = MaterialTheme.typography.bodySmall,
-                color = cs.onSurfaceVariant
-            )
-            Text("语音语言", style = MaterialTheme.typography.bodyMedium)
-            ChoiceChips(
-                options = listOf("auto" to "自动", "zh-CN" to "中文", "en-US" to "English"),
-                selected = s.voiceLang
-            ) { v -> app.settings.update { it.copy(voiceLang = v) } }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("每次回复后自动朗读", modifier = Modifier.weight(1f))
-                Switch(
-                    checked = s.autoSpeak,
-                    onCheckedChange = { v -> app.settings.update { it.copy(autoSpeak = v) } }
+                TextButton(onClick = {
+                    app.settings.update { cur -> AppSettings().copy(activeModel = cur.activeModel) }
+                    presetLoads += 1
+                }) { Text("恢复默认设置（保留当前所选模型）") }
+            }
+
+            Foldout("关于") {
+                Text(
+                    "MobileMoE Chat 1.0.0\n" +
+                        "推理引擎：ExecuTorch llama_main（修订版 4776f71b，arm64），作为子进程运行。\n" +
+                        "ExecuTorch 为 BSD 许可；MobileMoE 模型为 FAIR Noncommercial Research License，仅限非商业研究用途。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSurfaceVariant
                 )
             }
 
-            VoiceModelsPanel()
-
-            SectionTitle("代码运行")
-            Text(
-                "回复里的 Python / JavaScript / SQL 代码块带有「运行」按钮，在本机执行（SQL 使用内存数据库）并返回结果。Python 和 JavaScript 在沙箱 WebView 中运行（沙箱禁止网络加载；应用的网络权限用于主动下载模型）。\n" +
-                    "JavaScript：可用\n" +
-                    "Python（Pyodide）：" + (if (app.codeRunner.pythonInstalled()) "已安装" else "未安装（见 README「Python 运行时」）"),
-                style = MaterialTheme.typography.bodySmall,
-                color = cs.onSurfaceVariant
-            )
-
-            SectionTitle("高级")
-            OutlinedTextField(
-                value = s.extraArgs,
-                onValueChange = { v -> app.settings.update { it.copy(extraArgs = v) } },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("额外命令行参数（空格分隔）") },
-                placeholder = { Text("例如 --warmup=true") },
-                singleLine = true
-            )
-            Text("--num_bos（在提示词前再加几个 BOS；官方示例不加）", style = MaterialTheme.typography.bodyMedium)
-            ChoiceChips(
-                options = listOf(0 to "0", 1 to "1"),
-                selected = s.numBos
-            ) { v -> app.settings.update { it.copy(numBos = v) } }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("在回复下方显示速度统计", modifier = Modifier.weight(1f))
-                Switch(
-                    checked = s.showStats,
-                    onCheckedChange = { v -> app.settings.update { it.copy(showStats = v) } }
-                )
-            }
-
-            TextButton(onClick = {
-                app.settings.update { cur -> AppSettings().copy(activeModel = cur.activeModel) }
-                presetLoads += 1
-            }) { Text("恢复默认设置（保留当前所选模型）") }
-
-            SectionTitle("关于")
-            Text(
-                "MobileMoE Chat 1.0.0\n" +
-                    "推理引擎：ExecuTorch llama_main（修订版 4776f71b，arm64），作为子进程运行。\n" +
-                    "ExecuTorch 为 BSD 许可；MobileMoE 模型为 FAIR Noncommercial Research License，仅限非商业研究用途。",
-                style = MaterialTheme.typography.bodySmall,
-                color = cs.onSurfaceVariant
-            )
         }
     }
 }

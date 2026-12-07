@@ -74,6 +74,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -84,6 +85,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mobilemoe.chat.Phase
 import app.mobilemoe.chat.attach.AttachState
 import app.mobilemoe.chat.engine.ContextHelper
+import app.mobilemoe.chat.R
 import app.mobilemoe.chat.data.ChatMessage
 import app.mobilemoe.chat.data.Conversation
 import app.mobilemoe.chat.data.Role
@@ -706,15 +708,20 @@ private fun MessageItem(
                         Text("重新生成", style = MaterialTheme.typography.labelMedium)
                     }
                 }
-                val st = m.stats
-                if (showStats && st != null && st.generatedTokens > 0) {
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "%.1f tok/s · %d tokens · 首字 %.1fs".format(st.decodeTps, st.generatedTokens, st.ttftSec),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = cs.onSurfaceVariant
-                    )
-                }
+
+            }
+            val st = m.stats
+            if (showStats && st != null && st.generatedTokens > 0) {
+                val firstTextSec = st.firstTextSec
+                val first = if (firstTextSec == null) "引擎首字 %.2fs".format(st.ttftSec)
+                    else "首段到达 %.2fs".format(firstTextSec)
+                Text(
+                    text = "%.1f tok/s · 提示 %d tok · 生成 %d tok · %s".format(
+                        st.decodeTps, st.promptTokens, st.generatedTokens, first
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = cs.onSurfaceVariant
+                )
             }
         }
     }
@@ -802,13 +809,16 @@ private fun InputBar(
                 value = value,
                 onValueChange = onValueChange,
                 modifier = Modifier.weight(1f),
-                placeholder = { Text("给 MobileMoE 发消息") },
+                placeholder = { Text("发消息", maxLines = 1) },
                 shape = RoundedCornerShape(24.dp),
-                maxLines = 6
+                maxLines = 4
             )
             Spacer(Modifier.width(4.dp))
             IconButton(onClick = onMic, modifier = Modifier.size(48.dp)) {
-                Text(if (listening) "⏹" else "🎤")
+                Icon(
+                    painterResource(if (listening) R.drawable.ic_stop else R.drawable.ic_mic),
+                    contentDescription = if (listening) "停止语音输入" else "语音输入"
+                )
             }
             Spacer(Modifier.width(4.dp))
             if (generating) {

@@ -3,7 +3,7 @@
 在手机上**本地**运行 Meta MobileMoE（INT4 QAT 的 ExecuTorch `.pte`）的安卓聊天 App。Kotlin + Jetpack Compose。
 推理引擎是你编译的 `llama_main`（ExecuTorch 修订版 `4776f71b`，arm64），随 APK 一起打包，作为子进程运行。App 声明 `INTERNET`，用于用户主动下载模型；推理和代码执行设计为本地运行，尚需真机验证。系统语音服务可能联网。
 
-> **候选版状态（2026-12-07）**：Android 编译及软件检查已通过，真实权重和真机验收待完成。见 [验收清单](docs/TESTING.md)、[候选版验收矩阵](docs/CANDIDATE.md) 和 [runner 构建说明](docs/runner/BUILD.md)。
+> **候选版状态（2026-12-07）**：Android 编译及软件检查已通过，M 模型已有用户真机基线，新版推理与飞行模式仍待复测。见 [验收清单](docs/TESTING.md)、[候选版验收矩阵](docs/CANDIDATE.md) 和 [runner 构建说明](docs/runner/BUILD.md)。
 
 ## 功能
 
@@ -95,7 +95,7 @@ GitHub Actions 工作流已自动下载；本地构建时自己放。没放时�
 模型管理页 → “性能测试”。用当前模型和模板、`--ignore_eos=true`、temperature 0，对固定长度的英文填充提示词各跑 N 次（≥3 次时丢掉第 1 次，它在为页缓存付费），报告 prefill tok/s、decode tok/s、首字时间；“线程扫描”会在 2/3/4/6/8（不超过核数）个线程下各测一遍，帮你找到最快的线程数。逻辑在 `engine/Benchmark.kt`，界面在 `ui/BenchmarkScreen.kt`，入口靠 `ui/Nav.kt`（只在 `ModelsScreen` 加了一个按钮）。
 
 ## 图标与资源
-`tools/make_icons.py` 生成：自适应图标（渐变背景 + 前景“芯片与专家路由”+ 单色主题图标层）、通知图标、7 个界面矢量图标（`ic_mic / ic_stop / ic_speaker / ic_voice_wave / ic_play / ic_speed / ic_copy`，可用 `painterResource` + `Icon` 着色）、品牌色、字符串，以及 `docs/icon-512.png` 预览。`tools/verify_static.py` 会校验每个矢量的 `pathData` 语法。要启用圆形图标可在 `<application>` 加 `android:roundIcon="@mipmap/ic_launcher_round"`。
+桌面图标由聊天气泡前景、紫色背景和系统单色主题层组成。预览见 `docs/icon-512.png`。`tools/make_icons.py` 生成通知图标、小型界面图标和颜色、文字资源。
 
 ## 单元测试（Kotlin，写了但没在这里跑过）
 `EngineTest`（流解析 / 模板 / 提示词）、`SpeechTextTest`、`VoiceLogicTest`（Vosk JSON、模型选择、TTS 声音选择）、`CodeRunnerLogicTest`（语言、JS 转义、SQL 切分、表格、截断）、`BenchmarkTest`（中位数、汇总、方案、报告）。

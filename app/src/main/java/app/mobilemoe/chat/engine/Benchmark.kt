@@ -24,7 +24,8 @@ data class BenchRun(
     val prefillTps: Double,
     val decodeTps: Double,
     val ttftSec: Double,
-    val totalSec: Double
+    val totalSec: Double,
+    val firstTextSec: Double? = null
 )
 
 data class BenchSummary(
@@ -37,7 +38,9 @@ data class BenchSummary(
     val decodeTps: Double,
     val ttftSec: Double,
     val bestDecodeTps: Double,
-    val error: String?
+    val error: String?,
+    val totalSec: Double = 0.0,
+    val firstTextSec: Double? = null
 )
 
 object BenchmarkMath {
@@ -71,8 +74,21 @@ object BenchmarkMath {
             decodeTps = median(used.map { it.decodeTps }),
             ttftSec = median(used.map { it.ttftSec }),
             bestDecodeTps = used.maxOf { it.decodeTps },
-            error = null
+            error = null,
+            totalSec = median(used.map { it.totalSec }),
+            firstTextSec = used.mapNotNull { it.firstTextSec }.takeIf { it.isNotEmpty() }?.let(::median)
         )
+    }
+
+    /** Prefer fewer threads when the median engine time is within 3% of the fastest. */
+    fun recommendedThreads(summaries: List<BenchSummary>): Int? {
+        val eligible = summaries.filter {
+            it.runs >= 3 && it.okRuns == it.runs && it.totalSec.isFinite() && it.totalSec > 0
+        }
+        if (eligible.map { it.spec.threads }.distinct().size < 2 ||
+            eligible.map { it.promptTokens to it.generatedTokens }.distinct().size != 1) return null
+        val threshold = eligible.minOf { it.totalSec } * 1.03
+        return eligible.filter { it.totalSec <= threshold }.minOf { it.spec.threads }
     }
 }
 
@@ -92,8 +108,8 @@ object BenchmarkPlans {
         return if (fit.isEmpty()) listOf(maxOf(cores, 1)) else fit
     }
 
-    fun threadSweep(cores: Int): List<BenchCase> =
-        threadCandidates(cores).map { BenchCase("线程 $it（64→64）", 64, 64, it) }
+    fun threadSweep(cores: Int, promptTokens: Int = 64): List<BenchCase> =
+        threadCandidates(cores).map { BenchCase("线程 $it（$promptTokens→64）", promptTokens, 64, it) }
 }
 
 object BenchmarkPrompt {
@@ -129,7 +145,9 @@ object BenchmarkReport {
                 .append(s.promptTokens).append(" tok）\n")
             sb.append("  decode  ").append(fmt1(s.decodeTps)).append(" tok/s（最快 ")
                 .append(fmt1(s.bestDecodeTps)).append("，生成 ").append(s.generatedTokens).append(" tok）\n")
-            sb.append("  首字    ").append(fmt2(s.ttftSec)).append(" s   成功 ")
+            sb.append("  引擎首字 ").append(fmt2(s.ttftSec)).append(" s")
+            s.firstTextSec?.let { sb.append(" · 首段到达 ").append(fmt2(it)).append(" s") }
+            sb.append(" · 引擎总耗时 ").append(fmt2(s.totalSec)).append(" s   成功 ")
                 .append(s.okRuns).append('/').append(s.runs).append('\n')
         }
         return sb.toString().trimEnd()
@@ -190,20 +208,26 @@ class BenchmarkRunner(private val moe: MoEApp) {
             val template = moe.settings.value.template()
             val total = plan.size * iterations
             var done = 0
-            val finished = ArrayList<BenchSummary>()
-            for (c in plan) {
-                val runs = ArrayList<BenchRun>()
-                for (i in 1..iterations) {
-                    if (cancelled) break
-                    _state.value = BenchState.Running(c.label + " · 第 " + i + "/" + iterations + " 次", done, total)
-                    runs.add(runOnce(c, model, tokenizer, template))
-                    done++
+            val runsByCase = plan.map { ArrayList<BenchRun>() }
+            val isThreadSweep = plan.map { it.threads }.distinct().size > 1
+            val order = if (isThreadSweep) {
+                (1..iterations).flatMap { repeat ->
+                    // Alternate thread order to reduce bias from heat accumulating over the run.
+                    val cases = if (repeat % 2 == 1) plan.indices else plan.indices.reversed()
+                    cases.map { it to repeat }
                 }
-                if (runs.isNotEmpty()) {
-                    finished.add(BenchmarkMath.summarize(c, runs))
-                    _summaries.value = ArrayList(finished)
-                }
+            } else {
+                plan.indices.flatMap { caseIndex -> (1..iterations).map { caseIndex to it } }
+            }
+            for ((caseIndex, repeat) in order) {
                 if (cancelled) break
+                val c = plan[caseIndex]
+                _state.value = BenchState.Running(c.label + " · 第 " + repeat + "/" + iterations + " 次", done, total)
+                runsByCase[caseIndex].add(runOnce(c, model, tokenizer, template))
+                done++
+                _summaries.value = plan.indices.filter { runsByCase[it].isNotEmpty() }.map {
+                    BenchmarkMath.summarize(plan[it], runsByCase[it])
+                }
             }
             _state.value = BenchState.Finished(cancelled)
         } catch (e: CancellationException) {
@@ -239,6 +263,7 @@ class BenchmarkRunner(private val moe: MoEApp) {
         if (st == null || result.error != null) {
             return BenchRun(c, false, result.error ?: "没有拿到统计行（PyTorchObserver）", 0, 0, 0.0, 0.0, 0.0, 0.0)
         }
-        return BenchRun(c, true, null, st.promptTokens, st.generatedTokens, st.prefillTps, st.decodeTps, st.ttftSec, st.totalSec)
+        return BenchRun(c, true, null, st.promptTokens, st.generatedTokens, st.prefillTps,
+            st.decodeTps, st.ttftSec, st.totalSec, st.firstTextSec)
     }
 }

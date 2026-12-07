@@ -13,7 +13,8 @@ data class GenStats(
     val prefillTps: Double,
     val decodeTps: Double,
     val ttftSec: Double,
-    val totalSec: Double
+    val totalSec: Double,
+    val firstTextSec: Double? = null
 ) {
     fun toJson(): JSONObject {
         val o = JSONObject()
@@ -23,6 +24,7 @@ data class GenStats(
         o.put("dtps", fin(decodeTps))
         o.put("ttft", fin(ttftSec))
         o.put("total", fin(totalSec))
+        firstTextSec?.let { o.put("firstText", fin(it)) }
         return o
     }
 
@@ -35,7 +37,8 @@ data class GenStats(
             prefillTps = o.optDouble("ptps", 0.0),
             decodeTps = o.optDouble("dtps", 0.0),
             ttftSec = o.optDouble("ttft", 0.0),
-            totalSec = o.optDouble("total", 0.0)
+            totalSec = o.optDouble("total", 0.0),
+            firstTextSec = o.optDouble("firstText", Double.NaN).takeIf { it.isFinite() && it >= 0 }
         )
     }
 }

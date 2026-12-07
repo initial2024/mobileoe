@@ -1,5 +1,6 @@
 package app.mobilemoe.chat
 
+import app.mobilemoe.chat.data.AttachmentRef
 import app.mobilemoe.chat.data.ChatMessage
 import app.mobilemoe.chat.data.Role
 import app.mobilemoe.chat.data.TemplatePresets
@@ -42,6 +43,25 @@ class EngineTest {
         val r = PromptBuilder.build(TemplatePresets.MOBILEMOE.spec, "", msgs, 8192)
         assertEquals(prompt, r.text)
         assertEquals(0, r.droppedMessages)
+    }
+
+    @Test
+    fun evidenceInstructionFollowsAttachmentsInRetainedHistory() {
+        val raw = "样品含碳量为 0.45%。"
+        val first = ChatMessage(
+            role = Role.USER,
+            content = "样品是什么？",
+            attachments = listOf(AttachmentRef("sample.png", "document", raw.length, raw))
+        )
+        val followUp = ChatMessage(role = Role.USER, content = "报告中的含碳量是多少？")
+        val spec = TemplatePresets.MOBILEMOE.spec
+        val result = PromptBuilder.build(spec, "", listOf(first, followUp), 8192)
+        assertTrue(result.text.startsWith(spec.bos + spec.systemPrefix + PromptBuilder.ATTACHMENT_EVIDENCE))
+        assertTrue(result.text.contains(raw))
+        assertTrue(result.text.contains(followUp.content))
+        val withoutAttachment = PromptBuilder.build(spec, "", listOf(first.copy(folded = true), followUp), 8192)
+        assertTrue(withoutAttachment.text.startsWith(spec.bos + spec.userPrefix))
+        assertTrue(!withoutAttachment.text.contains(raw))
     }
 
     @Test
