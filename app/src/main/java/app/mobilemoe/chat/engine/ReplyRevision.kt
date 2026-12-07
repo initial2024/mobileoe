@@ -3,12 +3,13 @@ package app.mobilemoe.chat.engine
 import app.mobilemoe.chat.data.ChatMessage
 import app.mobilemoe.chat.data.Role
 import java.util.Locale
+import kotlin.text.RegexOption
 
 /** Purposeful follow-ups retain the question while asking the model for new substance. */
 internal object ReplyRevision {
     private val spaces = Regex("\\s+")
     private val detail = setOf("具体说明", "详细说说", "详细说明", "展开说说", "展开讲讲", "讲具体点", "具体一点",
-        "再具体一点", "继续解释", "elaborate", "explaininmoredetail", "explainfurther")
+        "再具体一点", "具体一些", "再具体一些", "说具体些", "详细一点", "继续解释", "elaborate", "explaininmoredetail", "explainfurther")
     private val rethink = setOf("再想想", "重新想想", "重新思考", "再思考一下", "换个角度", "仔细想想",
         "thinkagain", "rethink", "tryagain")
     private val example = setOf("举个例子", "举例", "举个具体例子", "举个实例", "给个例子",
@@ -20,7 +21,7 @@ internal object ReplyRevision {
             .lowercase(Locale.ROOT)
         return when (key) {
             in detail -> "继续回答原问题，补充至少两个具体机制、步骤或事实，给出一个例子。避免重复上一轮定义。"
-            in rethink -> "从头核对原问题的概念和推理。若上一轮有错，指出并纠正，再给出一条具体理由。"
+            in rethink -> "从头核对原问题的概念和推理。给出正确结论及一条具体理由。"
             in example -> "围绕原问题给出一个新的具体例子，并说明它为什么适用。"
             else -> null
         }
@@ -29,7 +30,6 @@ internal object ReplyRevision {
     fun prompt(history: List<ChatMessage>, instruction: String, retry: Boolean): List<ChatMessage> {
         val latest = history.lastOrNull() ?: return history
         if (latest.role != Role.USER || latest.kind.isNotEmpty()) return history
-        if (!retry) return history.dropLast(1) + latest.copy(content = latest.content + "\n\n" + instruction)
         val previousQuestion = if (direction(latest.content) == null) history.lastIndex else
             history.indexOfLast { it.role == Role.USER && it.kind.isEmpty() && !it.folded && direction(it.content) == null }
         val index = if (previousQuestion >= 0) previousQuestion else history.lastIndex
@@ -39,8 +39,16 @@ internal object ReplyRevision {
             content = request + "\n\n" + instruction + " 请从具体原理或例子直接开始。",
             attachments = (anchor.attachments + latest.attachments).distinct()
         )
-        return history.take(index) + merged
+        return if (retry) listOf(merged) else history.take(index) + merged
     }
+
+    private val architectureQuery = Regex("混合专家模型|mixture[ -]of[ -]experts", RegexOption.IGNORE_CASE)
+
+    fun modelArchitectureHint(request: String): String =
+        if (architectureQuery.containsMatchIn(request)) {
+            "MoE architecture facts: a router selects a few expert subnetworks inside one model for each token. " +
+                "Only the selected experts process that token. In many MoE language models the experts are feed-forward layers."
+        } else ""
 
     fun sameAnswer(first: String, second: String): Boolean {
         val a = normalize(first)

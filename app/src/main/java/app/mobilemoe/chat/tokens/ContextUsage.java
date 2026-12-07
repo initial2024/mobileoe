@@ -49,6 +49,15 @@ public final class ContextUsage {
     /** Estimated size of the prompt itself. */
     public int prompt() { return system + summary + history + attachments + input + overhead; }
 
+    /** The prompt displayed in the composer. A blank chat has no submitted or drafted turn. */
+    public int displayedPrompt() {
+        return summary == 0 && history == 0 && attachments == 0 && input == 0 ? 0 : prompt();
+    }
+
+    public double displayedFraction() { return limit <= 0 ? 0 : (double) displayedPrompt() / limit; }
+
+    public int displayedPercent() { return (int) Math.round(displayedFraction() * 100); }
+
     /** Prompt plus the reserve for the reply. */
     public int total() { return prompt() + reserve; }
 

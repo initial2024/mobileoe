@@ -12,7 +12,6 @@ import app.mobilemoe.chat.data.TemplateSpec
 import app.mobilemoe.chat.tokens.ContextUsage
 import app.mobilemoe.chat.tokens.PromptFormat
 import app.mobilemoe.chat.tokens.Turn
-import app.mobilemoe.chat.tools.BuiltinTools
 
 /** Glue between the conversation data and the Java helpers for token usage and context compression. */
 object ContextHelper {
@@ -34,10 +33,7 @@ object ContextHelper {
         spec.assistantPrefix, spec.assistantSuffix, spec.generationPrefix
     )
 
-    fun extraSystem(s: AppSettings): String {
-        val latest = "Answer the latest request. Use earlier messages only when relevant. Ask briefly when unclear."
-        return PromptBuilder.composeSystem(latest, if (s.toolsEnabled) BuiltinTools.defaultRegistry().systemSection() else "")
-    }
+    const val EXTRA_SYSTEM = "Answer the latest request. Use earlier messages only when relevant. Ask briefly when unclear."
 
     /** Prompt budget: the window minus the room kept for the reply. */
     fun promptBudget(s: AppSettings): Int = maxOf(256, s.contextTokens - s.maxNewTokens - 48)
@@ -81,7 +77,7 @@ object ContextHelper {
             PromptBuilder.ATTACHMENT_EVIDENCE
         } else ""
         return ContextUsage.compute(
-            format(s.template()), systemPrompt(s), PromptBuilder.composeSystem(extraSystem(s), evidence),
+            format(s.template()), systemPrompt(s), PromptBuilder.composeSystem(EXTRA_SYSTEM, evidence),
             if (startsTopic) "" else conv?.summary.orEmpty(),
             turns(sendable, budget), pendingBlock, pendingText, s.contextTokens, s.maxNewTokens, TokenEstimator.counter
         )

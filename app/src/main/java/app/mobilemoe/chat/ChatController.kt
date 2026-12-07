@@ -13,6 +13,8 @@ import app.mobilemoe.chat.data.Role
 import app.mobilemoe.chat.engine.GenerateRequest
 import app.mobilemoe.chat.engine.GenerateResult
 import app.mobilemoe.chat.engine.DeviceClock
+import app.mobilemoe.chat.engine.LocalToolRequest
+import app.mobilemoe.chat.engine.ModelToolText
 import app.mobilemoe.chat.engine.PreflightCheck
 import app.mobilemoe.chat.engine.PromptBuilder
 import app.mobilemoe.chat.engine.ReplyRevision
@@ -41,9 +43,6 @@ import app.mobilemoe.chat.data.AttachmentRef
 import app.mobilemoe.chat.engine.ContextHelper
 import app.mobilemoe.chat.engine.TokenEstimator
 import app.mobilemoe.chat.tokens.ContextCompressor
-import app.mobilemoe.chat.tools.BuiltinTools
-import app.mobilemoe.chat.tools.ToolRegistry
-import app.mobilemoe.chat.tools.ToolRunner
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -70,8 +69,6 @@ class ChatController(private val moe: MoEApp) {
     private val _compressing = MutableStateFlow(false)
     /** true while the context is being compressed (the model may be asked for a summary). */
     val compressing: StateFlow<Boolean> = _compressing.asStateFlow()
-
-    private val maxToolRounds = 3
 
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
@@ -148,8 +145,9 @@ class ChatController(private val moe: MoEApp) {
         if (t.isEmpty() && pending.isEmpty()) return false
         val localTime = if (pending.isEmpty()) DeviceClock.reply(t) else null
         val localSsh = if (pending.isEmpty() && localTime == null) SshInspection.reply(t) else null
-        val local = localTime ?: localSsh
-        val ready = if (local == null) ready() ?: return false else null
+        val utility = if (pending.isEmpty() && moe.settings.value.toolsEnabled) LocalToolRequest.reply(t) else null
+        val source = if (pending.isEmpty() && allowLocalExecution) LocalPythonRequest.suppliedCode(t) else null
+        val ready = if (localTime == null && localSsh == null && utility == null && source == null) ready() ?: return false else null
         val atts: List<AttachmentRef> = moe.attachments.takeReady()
 
         val now = System.currentTimeMillis()
@@ -161,6 +159,10 @@ class ChatController(private val moe: MoEApp) {
                 kind = DeviceClock.MESSAGE_KIND, note = "手机系统时钟 · 查询时刻")
             localSsh != null -> ChatMessage(role = Role.ASSISTANT, content = localSsh, createdAt = now,
                 kind = SshInspection.MESSAGE_KIND, note = "本机解析 · SSH 参数")
+            utility != null -> ChatMessage(role = Role.ASSISTANT, content = utility, createdAt = now,
+                kind = LocalToolRequest.MESSAGE_KIND, note = "本机工具结果")
+            source != null -> ChatMessage(role = Role.ASSISTANT, content = "", createdAt = now,
+                kind = LocalPythonRequest.MESSAGE_KIND)
             else -> ChatMessage(role = Role.ASSISTANT, content = "", createdAt = now)
         }
         val convId: String
@@ -182,9 +184,9 @@ class ChatController(private val moe: MoEApp) {
                     compressionLog = if (startTopic) emptyList() else it.compressionLog)
             }
         }
-        if (ready != null) {
-            val localRequest = if (allowLocalExecution) LocalPythonRequest.fromTypedText(t) else null
-            startGeneration(convId, ready, localRequest)
+        if (source != null || ready != null) {
+            val localRequest = if (allowLocalExecution && pending.isEmpty()) LocalPythonRequest.fromTypedText(t) else null
+            startGeneration(convId, ready, localRequest, suppliedCode = source)
         } else {
             _error.value = null
             scope.launch { moe.chats.persist(convId) }
@@ -209,14 +211,18 @@ class ChatController(private val moe: MoEApp) {
             scope.launch { moe.chats.persist(id) }
             return
         }
+        val request = msgs.last().content
+        // Automatic execution needs a fresh typed request. Regenerating a reply must not rerun code.
         val ready = ready() ?: return
+        val codeRequest = LocalPythonRequest.fromTypedText(request)
 
         val placeholder = ChatMessage(role = Role.ASSISTANT, content = "")
         val kept = msgs
         moe.chats.update(id) {
             it.copy(messages = kept + placeholder, updatedAt = System.currentTimeMillis())
         }
-        startGeneration(id, ready, replacedAnswer = lastReply?.takeIf { it.role == Role.ASSISTANT }?.content)
+        startGeneration(id, ready, replacedAnswer = lastReply?.takeIf { it.role == Role.ASSISTANT }?.content,
+            codeDraft = codeRequest)
     }
 
     fun stop() {
@@ -257,10 +263,12 @@ class ChatController(private val moe: MoEApp) {
     }
 
     private fun startGeneration(
-        convId: String, ready: Ready, localRequest: LocalPythonRequest? = null, replacedAnswer: String? = null
+        convId: String, ready: Ready?, localRequest: LocalPythonRequest? = null, replacedAnswer: String? = null,
+        suppliedCode: String? = null, codeDraft: LocalPythonRequest? = null
     ) {
         stopRequested = false
-        moe.engine.prepare()
+        _error.value = null
+        if (ready != null) moe.engine.prepare()
         _generatingConversation.value = convId
         _generating.value = true
         _phase.value = Phase.LOADING
@@ -268,11 +276,11 @@ class ChatController(private val moe: MoEApp) {
 
         job = scope.launch {
             try {
-                maybeAutoCompress(convId, ready)
-                if (stopRequested) {
-                    moe.chats.update(convId) { replaceLastAssistant(it, "", null, "已停止", null) }
-                } else {
-                    runGeneration(convId, ready, localRequest, replacedAnswer)
+                if (ready != null && localRequest == null && codeDraft == null) maybeAutoCompress(convId, ready)
+                when {
+                    stopRequested -> moe.chats.update(convId) { replaceLastAssistant(it, "", null, "已停止", null) }
+                    suppliedCode != null -> runRequestedCode(convId, suppliedCode)
+                    ready != null -> runGeneration(convId, ready, localRequest, replacedAnswer, codeDraft)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -340,7 +348,7 @@ class ChatController(private val moe: MoEApp) {
         val fmt = ContextHelper.format(spec)
         val turns = ContextHelper.turns(sendable, ContextHelper.attachBudget(s))
         val plan = ContextCompressor.plan(
-            fmt, ContextHelper.systemPrompt(s), ContextHelper.extraSystem(s), conv.summary, turns,
+            fmt, ContextHelper.systemPrompt(s), ContextHelper.EXTRA_SYSTEM, conv.summary, turns,
             s.contextTokens, s.maxNewTokens, s.keepLastMessages, TokenEstimator.counter
         )
         if (!plan.worthIt()) {
@@ -400,77 +408,61 @@ class ChatController(private val moe: MoEApp) {
     }
 
     private suspend fun runGeneration(
-        convId: String, ready: Ready, localRequest: LocalPythonRequest?, replacedAnswer: String?
+        convId: String, ready: Ready, localRequest: LocalPythonRequest?, replacedAnswer: String?,
+        codeDraft: LocalPythonRequest?
     ) {
-        val s: AppSettings = moe.settings.value
-        if (localRequest != null) {
-            val reply = generateOnce(convId, ready, s, registry = null, localRequest = localRequest) ?: return
-            if (!stopRequested) runRequestedCode(convId, reply)
+        val s = moe.settings.value
+        val codeRequest = localRequest ?: codeDraft
+        if (codeRequest != null) {
+            var reply = generateOnce(convId, ready, s, localRequest = codeRequest) ?: return
+            var code = LocalPythonRequest.completedCode(reply)
+            if (code == null && localRequest != null && !stopRequested) {
+                moe.chats.update(convId) { replaceLastAssistant(it, "", null, "正在重新生成完整的 Python 代码。", null) }
+                _phase.value = Phase.LOADING
+                reply = generateOnce(convId, ready, s, localRequest = codeRequest, retry = true) ?: return
+                code = LocalPythonRequest.completedCode(reply)
+            }
+            if (code == null) {
+                addReplyNote(convId, "本次未运行。模型没有返回完整的 Python 代码块，可直接发送 /run python 并在下一行粘贴代码。")
+            } else if (localRequest != null && !stopRequested) {
+                runRequestedCode(convId, code)
+            }
             return
         }
-        val registry: ToolRegistry? = if (s.toolsEnabled) BuiltinTools.defaultRegistry() else null
+
         val history = TopicContext.active(moe.chats.get(convId)?.messages.orEmpty().dropLast(1))
         val current = history.lastOrNull()
         val prior = replacedAnswer?.takeIf { it.isNotBlank() } ?: history.lastOrNull {
             it.role == Role.ASSISTANT && it.kind.isEmpty() && PromptBuilder.sendable(it)
         }?.content
-        val direction = if (prior == null || current?.role != Role.USER) null
+        val direction = if (current?.role != Role.USER) null
             else ReplyRevision.direction(current.content) ?: ReplyRevision.REGENERATE.takeIf { replacedAnswer != null }
-        var round = 0
-        while (true) {
-            val revision = direction.takeIf { round == 0 }
-            var raw = generateOnce(convId, ready, s, registry, direction = revision) ?: return
-            if (revision != null && prior != null && !stopRequested &&
-                (registry == null || ToolRegistry.parseCall(raw) == null) && ReplyRevision.sameAnswer(prior, raw)
-            ) {
-                moe.chats.update(convId) { replaceLastAssistant(it, "", null, "检测到相同回复，正在换角度重答。", null) }
-                _phase.value = Phase.LOADING
-                raw = generateOnce(convId, ready, s, registry, direction = revision, duplicateRetry = true) ?: return
-                if (ReplyRevision.sameAnswer(prior, raw)) {
-                    val note = "模型仍给出了相同答复，未能补充新内容。"
-                    moe.chats.update(convId) { replaceLastAssistant(it, replacedAnswer.orEmpty(), null, note, null) }
-                    return
-                }
-            }
-            if (registry == null || stopRequested) return
-            val call = ToolRegistry.parseCall(raw) ?: return
-            if (round >= maxToolRounds) return
-            round++
-            val before = call.before.trim()
-            val callText = if (call.error == null) {
-                (if (before.isEmpty()) "" else before + "\n") + ToolRegistry.OPEN + call.rawJson + ToolRegistry.CLOSE
-            } else {
-                raw.trim()
-            }
-            val result = withContext(Dispatchers.Default) { ToolRunner.run(registry, call, 8000L) }
-            val resultMsg = ChatMessage(role = Role.USER, content = ToolRunner.resultMessage(call, result), kind = "tool_result")
-            val placeholder = ChatMessage(role = Role.ASSISTANT, content = "")
-            moe.chats.update(convId) { c ->
-                val msgs = c.messages
-                val last = msgs.lastOrNull()
-                if (last == null || last.role != Role.ASSISTANT) {
-                    c
-                } else {
-                    c.copy(
-                        messages = msgs.dropLast(1) + last.copy(content = callText, kind = "tool_call") + resultMsg + placeholder,
-                        updatedAt = System.currentTimeMillis()
-                    )
-                }
-            }
-            _phase.value = Phase.LOADING
+        val raw = generateOnce(convId, ready, s, direction = direction) ?: return
+        val emittedCall = ModelToolText.start(raw) != null
+        val repeated = direction != null && prior != null && ReplyRevision.sameAnswer(prior, raw)
+        if ((!emittedCall && !repeated) || stopRequested) return
+
+        val progress = if (emittedCall) "正在重新生成正文。" else "检测到相同回复，正在换角度重答。"
+        moe.chats.update(convId) { replaceLastAssistant(it, "", null, progress, null) }
+        _phase.value = Phase.LOADING
+        val retry = generateOnce(convId, ready, s, direction = direction, retry = true) ?: return
+        if (ModelToolText.start(retry) != null) {
+            addReplyNote(convId, "模型未能完成正文，已停止本次生成。")
+        } else if (direction != null && prior != null && ReplyRevision.sameAnswer(prior, retry)) {
+            val note = "模型仍给出了相同答复，未能补充新内容。"
+            moe.chats.update(convId) { replaceLastAssistant(it, replacedAnswer.orEmpty(), null, note, null) }
         }
     }
 
-    private suspend fun runRequestedCode(convId: String, reply: String) = supervisorScope {
-        val code = LocalPythonRequest.completedCode(reply)
-        if (code == null) {
-            moe.chats.update(convId) { c ->
-                val last = c.messages.last()
-                val note = listOfNotNull(last.note, "本次未运行。需要一段完整的 Python 代码块。").joinToString(" · ")
-                c.copy(messages = c.messages.dropLast(1) + last.copy(note = note))
-            }
-            return@supervisorScope
+    private fun addReplyNote(convId: String, message: String) {
+        moe.chats.update(convId) { c ->
+            val last = c.messages.lastOrNull() ?: return@update c
+            val note = listOfNotNull(last.note, message).joinToString(" · ")
+            c.copy(messages = c.messages.dropLast(1) + last.copy(note = note))
         }
+    }
+
+    private suspend fun runRequestedCode(convId: String, code: String) = supervisorScope {
         val id = moe.chats.get(convId)?.messages?.lastOrNull()?.id ?: return@supervisorScope
         val markdown = "```python\n$code\n```"
         _phase.value = Phase.RUNNING_CODE
@@ -502,16 +494,18 @@ class ChatController(private val moe: MoEApp) {
         convId: String,
         ready: Ready,
         s: AppSettings,
-        registry: ToolRegistry?,
         localRequest: LocalPythonRequest? = null,
         direction: String? = null,
-        duplicateRetry: Boolean = false
+        retry: Boolean = false
     ): String? {
         val conv = moe.chats.get(convId) ?: return null
-        val previous = TopicContext.active(conv.messages.dropLast(1)) // last one is the empty assistant placeholder
+        val previous = TopicContext.active(conv.messages.dropLast(1)).filter(PromptBuilder::sendable)
+        val latest = previous.lastOrNull() ?: return null
         val history = when {
-            localRequest != null -> previous.dropLast(1) + previous.last().copy(content = localRequest.prompt)
-            direction != null -> ReplyRevision.prompt(previous, direction, duplicateRetry)
+            localRequest != null && retry -> listOf(latest.copy(content = localRequest.prompt))
+            localRequest != null -> previous.dropLast(1) + latest.copy(content = localRequest.prompt)
+            direction != null -> ReplyRevision.prompt(previous, direction, retry)
+            retry -> listOf(latest)
             else -> previous
         }
         val spec = s.template()
@@ -520,11 +514,13 @@ class ChatController(private val moe: MoEApp) {
         val wordHint = if (localRequest == null && current?.startsTopic == true && TopicContext.isolatedWord(current.content)) {
             "Address the single word in the latest message. Explain a common word briefly. For an ambiguous name, ask what the user wants to know."
         } else ""
-        val instructions = if (localRequest == null) PromptBuilder.composeSystem(ContextHelper.extraSystem(s), wordHint)
-            else LocalPythonRequest.SYSTEM
+        val instructions = if (localRequest == null) {
+            val facts = ReplyRevision.modelArchitectureHint(history.lastOrNull()?.content.orEmpty())
+            val plain = if (retry) "Answer in plain language. Give the requested answer directly." else ""
+            PromptBuilder.composeSystem(ContextHelper.EXTRA_SYSTEM, listOf(wordHint, facts, plain).joinToString(" ").trim())
+        } else LocalPythonRequest.SYSTEM
         val built = PromptBuilder.build(spec, ContextHelper.systemPrompt(s), history, budget,
-            if (duplicateRetry) "" else conv.summary, instructions)
-        val stops: List<String> = if (registry != null) spec.stops + ToolRegistry.stops().toList() else spec.stops
+            if (retry || direction != null) "" else conv.summary, instructions)
 
         val req = GenerateRequest(
             modelFile = ready.model.pte,
@@ -536,7 +532,7 @@ class ChatController(private val moe: MoEApp) {
             cpuThreads = s.cpuThreads,
             numBos = s.numBos,
             extraArgs = s.extraArgs.trim().split(Regex("\\s+")).filter { it.isNotEmpty() },
-            stopSequences = stops,
+            stopSequences = spec.stops,
             stopOnRepetition = s.stopOnRepetition && localRequest == null
         )
 
@@ -551,19 +547,20 @@ class ChatController(private val moe: MoEApp) {
                 val now = SystemClock.uptimeMillis()
                 if (now - lastPush >= 40L) {
                     lastPush = now
-                    setAssistantText(convId, acc.toString())
+                    setAssistantText(convId, ModelToolText.visible(acc.toString(), streaming = true))
                 }
             }
         }
 
         val retained = result.repetitionCutoff?.coerceAtMost(acc.length) ?: acc.length
-        val text = acc.substring(0, retained).trim()
+        val raw = acc.substring(0, retained).trim()
+        val text = ModelToolText.visible(raw).trim()
         var note: String? = null
         if (result.cancelled || stopRequested) {
             note = "已停止"
         } else if (result.repetitionCutoff != null) {
             note = "检测到重复生成，已自动停止。"
-        } else if (result.error == null && text.isEmpty()) {
+        } else if (result.error == null && raw.isEmpty()) {
             note = "（模型没有返回内容）"
         }
         if (built.droppedMessages > 0) {
@@ -583,8 +580,8 @@ class ChatController(private val moe: MoEApp) {
             moe.calibrator.observe(built.text, stats.promptTokens, s.numBos)
             moe.saveCalibrator()
         }
-        if (result.cancelled || stopRequested || result.error != null || result.repetitionCutoff != null || text.isEmpty()) return null
-        return text
+        if (result.cancelled || stopRequested || result.error != null || (result.repetitionCutoff != null && ModelToolText.start(raw) == null) || raw.isEmpty()) return null
+        return raw
     }
 
     private fun setAssistantText(convId: String, text: String) {

@@ -30,10 +30,10 @@ internal fun FeatureSettingsSection() {
     }
     SliderSetting("压缩时保留的最近消息", s.keepLastMessages.toString(), s.keepLastMessages.toFloat(),
         2f..10f, 7) { value -> settings.update { it.copy(keepLastMessages = value.roundToInt()) } }
-    FeatureSwitch("本地工具调用（实验性）", s.toolsEnabled) { value ->
+    FeatureSwitch("聊天中的本地计算与换算", s.toolsEnabled) { value ->
         settings.update { it.copy(toolsEnabled = value) }
     }
-    Text("默认关闭。开启后，模型只能使用应用内置的本地工具。",
+    Text("开启后，可直接发送「计算 (12+8)*3」或「/convert 5 km to mi」。查询系统时间始终可用。",
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 

@@ -30,6 +30,16 @@ class LocalPythonRequestTest {
     }
 
     @Test
+    fun explicitSourceBypassesModelGenerationAndPreservesIndentation() {
+        val source = "for i in range(3):\n    print(i)"
+        assertEquals(source, LocalPythonRequest.suppliedCode("/run python\n" + source))
+        assertEquals("print(5 + 3)", LocalPythonRequest.suppliedCode(LocalPythonRequest.EXAMPLE))
+        assertEquals("print(7)", LocalPythonRequest.suppliedCode("/run python print(7)"))
+        assertNull(LocalPythonRequest.suppliedCode("/run python 计算 5+3"))
+        assertNull(LocalPythonRequest.suppliedCode("写一个 Python 程序，并运行"))
+    }
+
+    @Test
     fun extractsOnlyOneCompletePythonBlock() {
         assertEquals("print(5+3)", LocalPythonRequest.completedCode(
             "我无法运行。\r\n```python\r\nprint(5+3)\r\n```\r\n空想的结果 9。"

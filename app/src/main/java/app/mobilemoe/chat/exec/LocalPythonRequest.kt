@@ -4,6 +4,20 @@ package app.mobilemoe.chat.exec
 internal data class LocalPythonRequest(val prompt: String) {
     companion object {
         private val command = Regex("""(?is)^/run\s+python(?:3)?\s+(.+)$""")
+        private val sourceCommand = Regex("""(?is)^/run[ \t]+python(?:3)?(?:(?:[ \t]*\r?\n)|[ \t]+)(.+)$""")
+        private val inlineSource = Regex("""^(?:print\s*\(|[A-Za-z_]\w*\s*=(?!=)|(?:def|for|while|if)\s+\w+[^\n]*:)""")
+        const val MESSAGE_KIND = "local_python"
+        const val EXAMPLE = "/run python\nprint(5 + 3)"
+
+        /** An explicit multiline command supplies source verbatim. A same-line command may request code generation. */
+        fun suppliedCode(text: String): String? {
+            val match = sourceCommand.matchEntire(text.trim()) ?: return null
+            val body = match.groupValues[1].replace("\r\n", "\n").trimEnd()
+            completedCode(body)?.let { return it }
+            val multilineCommand = text.trim().lineSequence().first().trim().matches(Regex("(?i)/run[ \\t]+python(?:3)?"))
+            return body.takeIf { multilineCommand || inlineSource.containsMatchIn(it) }
+        }
+
         private val language = Regex("""(?i)python(?:3)?""")
         private val excluded = Regex("""(?i)不要|无需|不用|不必|别|禁止|\b(?:never|without|do not|don['’]t|no execution)\b""")
         private val zh = Regex("""(?i)(?:(?:并(?:且)?|然后|再)(?:直接|在本地|在本机)?|直接)(?:运行|执行)(?:一下|它|这段代码|代码|脚本|看看结果)?(?:显示结果|输出结果|并显示结果|并输出结果)?$""")

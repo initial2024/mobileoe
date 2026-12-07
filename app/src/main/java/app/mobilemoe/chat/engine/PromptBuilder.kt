@@ -23,6 +23,8 @@ object PromptBuilder {
     /** A message that takes part in the prompt (folded, failed and empty messages do not). */
     fun sendable(m: ChatMessage): Boolean =
         (m.role == Role.USER || m.role == Role.ASSISTANT) && !m.folded && m.error == null &&
+            m.kind != "tool_call" && m.kind != "tool_result" &&
+            (m.role != Role.ASSISTANT || m.content.isBlank() || ModelToolText.start(m.content) == null) &&
             (m.content.isNotBlank() || m.attachments.isNotEmpty())
 
     /** System prompt, optional extra system text (tool instructions) and the summary of folded messages as one block. */

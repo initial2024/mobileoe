@@ -6,6 +6,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.core.content.ContextCompat
+import app.mobilemoe.chat.engine.LocalToolRequest
 import app.mobilemoe.chat.voice.VoiceManager
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -129,7 +130,7 @@ fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit) {
     val sorted = remember(all) { all.sortedByDescending { it.updatedAt } }
 
     var input by rememberSaveable { mutableStateOf("") }
-    val requestedRun = remember(input) { LocalPythonRequest.fromTypedText(input) != null }
+    val requestedRun = remember(input) { LocalPythonRequest.suppliedCode(input) != null || LocalPythonRequest.fromTypedText(input) != null }
     var calculatorOpen by rememberSaveable { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
     var topicMode by rememberSaveable(currentId) { mutableStateOf(TopicMode.AUTO) }
@@ -777,7 +778,10 @@ private fun MessageItem(
                     TextButton(onClick = onCopy) { Text("复制", style = MaterialTheme.typography.labelMedium) }
                     TextButton(onClick = onSpeak) { Text("朗读", style = MaterialTheme.typography.labelMedium) }
                 }
-                if (isLast && !busy && m.kind != SshInspection.MESSAGE_KIND) {
+                if (isLast && !busy && m.kind !in setOf(
+                        SshInspection.MESSAGE_KIND, LocalToolRequest.MESSAGE_KIND, LocalPythonRequest.MESSAGE_KIND
+                    )
+                ) {
                     TextButton(onClick = onRegenerate) {
                         Text(if (m.kind == DeviceClock.MESSAGE_KIND) "刷新" else "重新生成",
                             style = MaterialTheme.typography.labelMedium)
@@ -807,7 +811,6 @@ private fun EmptyState(hasModel: Boolean, onOpenModels: () -> Unit, onPick: (Str
     val suggestions = listOf(
         "现在几点？",
         "用三句话解释什么是混合专家模型。",
-        "写一个 Python 函数，判断字符串是不是回文。",
         "帮我安排明天的学习，最多 5 个时段，留出休息和睡眠。"
     )
     Column(
@@ -853,13 +856,8 @@ private fun EmptyState(hasModel: Boolean, onOpenModels: () -> Unit, onPick: (Str
                     Text(s, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
-            Spacer(Modifier.height(16.dp))
-            Text(
-                "提示：MobileMoE 以英文为主，英文提问效果最好。",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
+        TextButton(onClick = { onPick(LocalPythonRequest.EXAMPLE) }) { Text("运行本机 Python 示例") }
     }
 }
 

@@ -26,7 +26,7 @@ data class AppSettings(
     /** "auto" | "zh-CN" | "en-US": language for speech recognition and read-aloud. */
     val voiceLang: String = "auto",
     val autoSpeak: Boolean = false,
-    /** Let the model call built-in tools (calculator, date and time, unit conversion). Experimental. */
+    /** Handle explicit calculator and unit conversion commands locally. */
     val toolsEnabled: Boolean = false,
     /** Compress the context automatically when it is [compressThreshold] percent full. */
     val autoCompress: Boolean = false,

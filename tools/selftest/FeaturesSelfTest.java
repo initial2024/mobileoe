@@ -128,6 +128,11 @@ public class FeaturesSelfTest {
         check("usage fraction in range", u.fraction() > 0 && u.fraction() < 1 && u.percent() >= 0);
         check("usage ok level", u.level(80) == ContextUsage.Level.OK);
         check("usage rows end with reserve", "reserve".equals(u.rows().get(u.rows().size() - 1).key) && u.rows().get(0).label(true).length() > 0);
+        ContextUsage empty = ContextUsage.compute(f, "Be brief.", "", "", new ArrayList<>(), "", "", 8192, 2048, null);
+        eq("empty conversation displays zero", 0, empty.displayedPrompt());
+        eq("empty conversation meter is zero percent", 0, empty.displayedPercent());
+        check("empty conversation still accounts for reserve and template", empty.total() > 2048);
+        eq("active conversation only displays prompt", u.prompt(), u.displayedPrompt());
         ContextUsage big = ContextUsage.compute(f, "", "", "", turns(30, 600), "", "", 2048, 512, null);
         check("usage full level", big.level(80) == ContextUsage.Level.FULL && big.free() == 0);
         ContextUsage withAtt = ContextUsage.compute(f, "", "tools text", "old summary", t, "[Attachment 1: a.txt]\nbody", "", 4096, 512, null);

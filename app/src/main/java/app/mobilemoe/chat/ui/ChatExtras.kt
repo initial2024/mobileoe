@@ -53,7 +53,7 @@ import app.mobilemoe.chat.tools.ToolRegistry
 @Composable
 internal fun ContextMeter(usage: ContextUsage, warnPercent: Int, busy: Boolean, onClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
-    val level = usage.level(warnPercent)
+    val level = if (usage.displayedPrompt() == 0) ContextUsage.Level.OK else usage.level(warnPercent)
     val color = when (level) {
         ContextUsage.Level.OK -> cs.primary
         ContextUsage.Level.WARN -> cs.tertiary
@@ -68,10 +68,10 @@ internal fun ContextMeter(usage: ContextUsage, warnPercent: Int, busy: Boolean, 
             level != ContextUsage.Level.OK -> " · 查看压缩选项"
             else -> ""
         }
-        Text("上下文约 ${usage.total()} / ${usage.limit} · ${usage.percent()}%$status",
+        Text("上下文约 ${usage.displayedPrompt()} / ${usage.limit} · ${usage.displayedPercent()}%$status",
             color = color, style = MaterialTheme.typography.labelSmall)
         LinearProgressIndicator(
-            progress = { usage.fraction().toFloat().coerceIn(0f, 1f) },
+            progress = { usage.displayedFraction().toFloat().coerceIn(0f, 1f) },
             modifier = Modifier.fillMaxWidth().height(3.dp),
             color = color
         )
@@ -95,7 +95,9 @@ internal fun ContextDialog(
         text = {
             Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("估算占用 ${usage.total()} / ${usage.limit}")
+                Text("预计输入 ${usage.displayedPrompt()} / ${usage.limit} Tokens")
+                if (usage.displayedPrompt() == 0) Text("空对话。系统提示与模板将在发送时计入。")
+                Text("预算含回复预留 ${usage.total()} / ${usage.limit}")
                 for (row in usage.rows()) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(row.label(true))
