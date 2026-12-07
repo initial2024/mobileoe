@@ -12,9 +12,11 @@ import app.mobilemoe.chat.data.ModelInfo
 import app.mobilemoe.chat.data.Role
 import app.mobilemoe.chat.engine.GenerateRequest
 import app.mobilemoe.chat.engine.GenerateResult
+import app.mobilemoe.chat.engine.AndroidInspection
 import app.mobilemoe.chat.engine.AppInfo
 import app.mobilemoe.chat.engine.ConversationTitle
 import app.mobilemoe.chat.engine.DeviceClock
+import app.mobilemoe.chat.engine.LocalInspection
 import app.mobilemoe.chat.engine.LocalToolRequest
 import app.mobilemoe.chat.engine.ModelToolText
 import app.mobilemoe.chat.engine.PreflightCheck
@@ -50,6 +52,7 @@ import app.mobilemoe.chat.tokens.ContextCompressor
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import org.json.JSONObject
 
 enum class Phase { IDLE, LOADING, STREAMING, RUNNING_CODE, TITLING }
 
@@ -147,17 +150,31 @@ class ChatController(private val moe: MoEApp) {
         }
         val pending = moe.attachments.readyRefs()
         if (t.isEmpty() && pending.isEmpty()) return false
-        val appInfo = if (pending.isEmpty()) appInfoReply(t) else null
+        val existing = _currentId.value?.let { moe.chats.get(it) }
+        val startTopic = existing != null && TopicContext.startsTopic(topicMode, t, pending.isNotEmpty())
+        val prior = if (startTopic) emptyList() else existing?.messages.orEmpty()
+        val appInfo = if (pending.isEmpty()) appInfoReply(t, prior) else null
         val localTime = if (pending.isEmpty()) DeviceClock.reply(t) else null
         val localSsh = if (pending.isEmpty() && localTime == null) SshInspection.reply(t) else null
         val utility = if (pending.isEmpty() && moe.settings.value.toolsEnabled) LocalToolRequest.reply(t) else null
         val source = if (pending.isEmpty() && allowLocalExecution) LocalPythonRequest.suppliedCode(t) else null
-        val ready = if (appInfo == null && localTime == null && localSsh == null && utility == null && source == null) ready() ?: return false else null
+        val inspection = if (pending.isEmpty() && allowLocalExecution) LocalInspection.byCode(t) else null
+        val direct = if (pending.isEmpty() && appInfo == null && localTime == null) LocalInspection.direct(t) else null
+        val snapshot = (inspection?.scope ?: direct)?.let(::readLocalState)
+        val inspectionHelp = pending.isEmpty() && inspection == null && LocalInspection.isCommand(t)
+        val ready = when {
+            inspection != null && snapshot?.readings?.isNotEmpty() == true && requestedCodeRunner.pythonInstalled() -> ready()
+            appInfo != null || localTime != null || localSsh != null || utility != null ||
+                source != null || snapshot != null || inspectionHelp -> null
+            else -> ready() ?: return false
+        }
         val atts: List<AttachmentRef> = moe.attachments.takeReady()
-
         val now = System.currentTimeMillis()
-        val existing = _currentId.value?.let { moe.chats.get(it) }
-        val startTopic = existing != null && TopicContext.startsTopic(topicMode, t, atts.isNotEmpty())
+        val receipt = snapshot?.let {
+            ChatMessage(role = Role.ASSISTANT, content = it.display(), createdAt = now,
+                kind = LocalInspection.RECEIPT_KIND,
+                note = if (inspection != null && ready == null) "已读取本机数据。模型或 Python 运行时未就绪，跳过代码。" else null)
+        }
         val user = ChatMessage(role = Role.USER, content = t, createdAt = now, attachments = atts, startsTopic = startTopic)
         val reply = when {
             appInfo != null -> ChatMessage(role = Role.ASSISTANT, content = appInfo, createdAt = now,
@@ -168,17 +185,25 @@ class ChatController(private val moe: MoEApp) {
                 kind = SshInspection.MESSAGE_KIND, note = "本机解析 · SSH 参数")
             utility != null -> ChatMessage(role = Role.ASSISTANT, content = utility, createdAt = now,
                 kind = LocalToolRequest.MESSAGE_KIND, note = "本机工具结果")
+            inspection != null && ready != null -> ChatMessage(role = Role.ASSISTANT, content = "", createdAt = now,
+                kind = LocalInspection.CODE_KIND)
+            receipt != null -> receipt
+            inspectionHelp -> ChatMessage(role = Role.ASSISTANT, content = LocalInspection.help, createdAt = now,
+                kind = LocalToolRequest.MESSAGE_KIND)
             source != null -> ChatMessage(role = Role.ASSISTANT, content = "", createdAt = now,
                 kind = LocalPythonRequest.MESSAGE_KIND)
             else -> ChatMessage(role = Role.ASSISTANT, content = "", createdAt = now)
         }
+        val newMessages = if (inspection != null && ready != null && receipt != null) {
+            listOf(user, receipt, reply)
+        } else listOf(user, reply)
         val convId: String
         if (existing == null) {
             val c = Conversation(
                 title = autoTitle(if (t.isNotEmpty()) t else (atts.firstOrNull()?.name ?: "附件")),
                 createdAt = now,
                 updatedAt = now,
-                messages = listOf(user, reply),
+                messages = newMessages,
                 titlePending = true
             )
             moe.chats.add(c)
@@ -187,14 +212,16 @@ class ChatController(private val moe: MoEApp) {
         } else {
             convId = existing.id
             moe.chats.update(convId) {
-                it.copy(messages = it.messages + user + reply, updatedAt = now,
+                it.copy(messages = it.messages + newMessages, updatedAt = now,
                     summary = if (startTopic) "" else it.summary,
                     compressionLog = if (startTopic) emptyList() else it.compressionLog)
             }
         }
         if (source != null || ready != null) {
-            val localRequest = if (allowLocalExecution && pending.isEmpty()) LocalPythonRequest.fromTypedText(t) else null
-            startGeneration(convId, ready, localRequest, suppliedCode = source)
+            val localRequest = if (inspection != null && snapshot != null) snapshot.request(inspection.task)
+                else if (allowLocalExecution && pending.isEmpty()) LocalPythonRequest.fromTypedText(t) else null
+            startGeneration(convId, ready, localRequest, suppliedCode = source,
+                inspection = snapshot?.takeIf { inspection != null })
         } else {
             _error.value = null
             scope.launch { moe.chats.persist(convId) }
@@ -210,12 +237,17 @@ class ChatController(private val moe: MoEApp) {
         if (lastUser < 0) return
         val msgs = conv.messages.take(lastUser + 1)
         val lastReply = conv.messages.lastOrNull()
-        if (lastReply?.kind == DeviceClock.MESSAGE_KIND || lastReply?.kind == AppInfo.MESSAGE_KIND) {
-            val request = msgs.last().content
-            val updated = (if (lastReply.kind == AppInfo.MESSAGE_KIND) appInfoReply(request) else DeviceClock.reply(request))
-                ?: return
+        if (lastReply?.kind in setOf(DeviceClock.MESSAGE_KIND, AppInfo.MESSAGE_KIND, LocalInspection.RECEIPT_KIND)) {
+            val reply = lastReply ?: return
+            val request = msgs.last()
+            val updated = when (reply.kind) {
+                AppInfo.MESSAGE_KIND -> appInfoReply(request.content, if (request.startsTopic) emptyList() else msgs.dropLast(1))
+                LocalInspection.RECEIPT_KIND -> (LocalInspection.direct(request.content)
+                    ?: LocalInspection.byCode(request.content)?.scope)?.let { readLocalState(it).display() }
+                else -> DeviceClock.reply(request.content)
+            } ?: return
             moe.chats.update(id) { c ->
-                c.copy(messages = msgs + lastReply.copy(content = updated, createdAt = System.currentTimeMillis()),
+                c.copy(messages = msgs + reply.copy(content = updated, createdAt = System.currentTimeMillis()),
                     updatedAt = System.currentTimeMillis())
             }
             scope.launch { moe.chats.persist(id) }
@@ -235,8 +267,18 @@ class ChatController(private val moe: MoEApp) {
             codeDraft = codeRequest)
     }
 
-    private fun appInfoReply(text: String): String? {
-        val query = AppInfo.query(text) ?: return null
+    private fun readLocalState(state: LocalInspection.Scope): LocalInspection.Snapshot {
+        val settings = moe.settings.value
+        return try {
+            AndroidInspection.read(moe, state, moe.models.find(settings.activeModel)?.name,
+                settings.toolsEnabled, requestedCodeRunner.pythonInstalled())
+        } catch (_: RuntimeException) {
+            LocalInspection.Snapshot(state, emptyMap())
+        }
+    }
+
+    private fun appInfoReply(text: String, prior: List<ChatMessage> = emptyList()): String? {
+        val query = AppInfo.queryInConversation(text, prior, continuesTopic = true) ?: return null
         val settings = moe.settings.value
         val model = moe.models.find(settings.activeModel)
         return AppInfo.reply(query, model?.name, settings.toolsEnabled, requestedCodeRunner.pythonInstalled())
@@ -281,7 +323,8 @@ class ChatController(private val moe: MoEApp) {
 
     private fun startGeneration(
         convId: String, ready: Ready?, localRequest: LocalPythonRequest? = null, replacedAnswer: String? = null,
-        suppliedCode: String? = null, codeDraft: LocalPythonRequest? = null
+        suppliedCode: String? = null, codeDraft: LocalPythonRequest? = null,
+        inspection: LocalInspection.Snapshot? = null
     ) {
         stopRequested = false
         _error.value = null
@@ -298,7 +341,7 @@ class ChatController(private val moe: MoEApp) {
                     stopRequested -> moe.chats.update(convId) { replaceLastAssistant(it, "", null, "已停止", null) }
                     suppliedCode != null -> runRequestedCode(convId, suppliedCode)
                     ready != null -> {
-                        runGeneration(convId, ready, localRequest, replacedAnswer, codeDraft)
+                        runGeneration(convId, ready, localRequest, replacedAnswer, codeDraft, inspection)
                         if (!stopRequested && localRequest == null && codeDraft == null) {
                             maybeGenerateTitle(convId, ready)
                         }
@@ -484,7 +527,7 @@ class ChatController(private val moe: MoEApp) {
 
     private suspend fun runGeneration(
         convId: String, ready: Ready, localRequest: LocalPythonRequest?, replacedAnswer: String?,
-        codeDraft: LocalPythonRequest?
+        codeDraft: LocalPythonRequest?, inspection: LocalInspection.Snapshot?
     ) {
         val s = moe.settings.value
         val codeRequest = localRequest ?: codeDraft
@@ -498,9 +541,14 @@ class ChatController(private val moe: MoEApp) {
                 code = LocalPythonRequest.completedCode(reply)
             }
             if (code == null) {
-                addReplyNote(convId, "本次未运行。模型没有返回完整的 Python 代码块，可直接发送 /run python 并在下一行粘贴代码。")
+                val note = if (inspection == null) {
+                    "本次未运行。模型没有返回完整的 Python 代码块，可直接发送 /run python 并在下一行粘贴代码。"
+                } else {
+                    "模型没有返回完整的查询代码。本机查询结果已在上方显示。"
+                }
+                addReplyNote(convId, note)
             } else if (localRequest != null && !stopRequested) {
-                runRequestedCode(convId, code)
+                runRequestedCode(convId, code, inspection)
             }
             return
         }
@@ -533,12 +581,17 @@ class ChatController(private val moe: MoEApp) {
         }
     }
 
-    private suspend fun runRequestedCode(convId: String, code: String) = supervisorScope {
+    private suspend fun runRequestedCode(
+        convId: String, code: String, inspection: LocalInspection.Snapshot? = null
+    ) = supervisorScope {
         val id = moe.chats.get(convId)?.messages?.lastOrNull()?.id ?: return@supervisorScope
         val markdown = "```python\n$code\n```"
         _phase.value = Phase.RUNNING_CODE
         setAssistantText(convId, markdown)
-        val task = async { requestedCodeRunner.runRequestedPython(code) }
+        val snapshot = inspection?.let {
+            JSONObject(it.readings.mapValues { (_, reading) -> reading.value ?: JSONObject.NULL }).toString()
+        }
+        val task = async { requestedCodeRunner.runRequestedPython(code, snapshot) }
         codeJob = task
         val result = try {
             task.await()
@@ -573,7 +626,7 @@ class ChatController(private val moe: MoEApp) {
         val previous = TopicContext.active(conv.messages.dropLast(1)).filter(PromptBuilder::sendable)
         val latest = previous.lastOrNull() ?: return null
         val history = when {
-            localRequest != null && retry -> listOf(latest.copy(content = localRequest.prompt))
+            localRequest != null && (retry || localRequest.isolated) -> listOf(latest.copy(content = localRequest.prompt))
             localRequest != null -> previous.dropLast(1) + latest.copy(content = localRequest.prompt)
             revision != null -> revision.prompt(retry)
             retry -> listOf(latest)
@@ -589,9 +642,9 @@ class ChatController(private val moe: MoEApp) {
             val facts = ReplyRevision.modelArchitectureHint(history.lastOrNull()?.content.orEmpty())
             val plain = if (retry) "Answer in plain language. Give the requested answer directly." else ""
             PromptBuilder.composeSystem(ContextHelper.EXTRA_SYSTEM, listOf(wordHint, facts, plain).joinToString(" ").trim())
-        } else LocalPythonRequest.SYSTEM
+        } else localRequest.system
         val built = PromptBuilder.build(spec, ContextHelper.systemPrompt(s), history, budget,
-            if (retry || revision != null) "" else conv.summary, instructions)
+            if (retry || revision != null || localRequest?.isolated == true) "" else conv.summary, instructions)
 
         if (built.estimatedTokens > budget) {
             moe.chats.update(convId) {
@@ -606,11 +659,14 @@ class ChatController(private val moe: MoEApp) {
             tokenizerPath = ready.tokenizer,
             prompt = built.text,
             temperature = s.temperature.coerceIn(0f, 1f),
-            maxNewTokens = ContextHelper.replyReserve(s),
+            maxNewTokens = if (localRequest?.isolated == true) minOf(ContextHelper.replyReserve(s), 160)
+                else ContextHelper.replyReserve(s),
             cpuThreads = s.cpuThreads,
             numBos = s.numBos,
-            extraArgs = s.extraArgs.trim().split(Regex("\\s+")).filter { it.isNotEmpty() },
+            extraArgs = if (localRequest?.isolated == true) emptyList()
+                else s.extraArgs.trim().split(Regex("\\s+")).filter { it.isNotEmpty() },
             stopSequences = spec.stops,
+            privateRun = localRequest?.isolated == true,
             stopOnRepetition = s.stopOnRepetition && localRequest == null
         )
 

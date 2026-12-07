@@ -1,7 +1,11 @@
 package app.mobilemoe.chat.exec
 
 /** Authorization comes only from the current text the user explicitly sent. */
-internal data class LocalPythonRequest(val prompt: String) {
+internal data class LocalPythonRequest(
+    val prompt: String,
+    val system: String = SYSTEM,
+    val isolated: Boolean = false
+) {
     companion object {
         private val command = Regex("""(?is)^/run\s+python(?:3)?\s+(.+)$""")
         private val sourceCommand = Regex("""(?is)^/run[ \t]+python(?:3)?(?:(?:[ \t]*\r?\n)|[ \t]+)(.+)$""")

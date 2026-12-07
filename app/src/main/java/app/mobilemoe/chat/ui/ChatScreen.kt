@@ -87,6 +87,7 @@ import app.mobilemoe.chat.Phase
 import app.mobilemoe.chat.attach.AttachState
 import app.mobilemoe.chat.engine.ContextHelper
 import app.mobilemoe.chat.engine.AppInfo
+import app.mobilemoe.chat.engine.LocalInspection
 import app.mobilemoe.chat.engine.DeviceClock
 import app.mobilemoe.chat.engine.SshInspection
 import app.mobilemoe.chat.engine.TopicContext
@@ -741,7 +742,7 @@ private fun MessageItem(
                 }
             }
         } else {
-            SelectionContainer { MarkdownText(m.content, canRunCode = !streaming, localRun = m.codeRun) }
+            SelectionContainer { MarkdownText(m.content, canRunCode = !streaming && m.kind != LocalInspection.CODE_KIND, localRun = m.codeRun) }
             if (streaming && phase == Phase.RUNNING_CODE) {
                 Row(
                     modifier = Modifier.padding(top = 8.dp),
@@ -782,11 +783,12 @@ private fun MessageItem(
                     TextButton(onClick = onSpeak) { Text("朗读", style = MaterialTheme.typography.labelMedium) }
                 }
                 if (isLast && !busy && m.kind !in setOf(
-                        SshInspection.MESSAGE_KIND, LocalToolRequest.MESSAGE_KIND, LocalPythonRequest.MESSAGE_KIND
+                        SshInspection.MESSAGE_KIND, LocalToolRequest.MESSAGE_KIND,
+                        LocalPythonRequest.MESSAGE_KIND, LocalInspection.CODE_KIND
                     )
                 ) {
                     TextButton(onClick = onRegenerate) {
-                        Text(if (m.kind == DeviceClock.MESSAGE_KIND || m.kind == AppInfo.MESSAGE_KIND) "刷新" else "重新生成",
+                        Text(if (m.kind in setOf(DeviceClock.MESSAGE_KIND, AppInfo.MESSAGE_KIND, LocalInspection.RECEIPT_KIND)) "刷新" else "重新生成",
                             style = MaterialTheme.typography.labelMedium)
                     }
                 }
@@ -813,6 +815,7 @@ private fun MessageItem(
 private fun EmptyState(hasModel: Boolean, onOpenModels: () -> Unit, onPick: (String) -> Unit) {
     val suggestions = listOf(
         "现在几点？",
+        "你有什么工具可以使用？",
         "用三句话解释什么是混合专家模型。",
         "帮我安排明天的学习，最多 5 个时段，留出休息和睡眠。"
     )

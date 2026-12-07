@@ -26,6 +26,7 @@ object PromptBuilder {
     fun sendable(m: ChatMessage): Boolean =
         (m.role == Role.USER || m.role == Role.ASSISTANT) && !m.folded && m.error == null &&
             m.kind != "tool_call" && m.kind != "tool_result" &&
+            m.kind != LocalInspection.RECEIPT_KIND && m.kind != LocalInspection.CODE_KIND &&
             (m.role != Role.ASSISTANT || m.content.isBlank() || ModelToolText.start(m.content) == null) &&
             (m.content.isNotBlank() || m.attachments.isNotEmpty())
 

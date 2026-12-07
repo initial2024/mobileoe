@@ -144,7 +144,7 @@ def _join(*parts):
     return "".join(parts)
 
 
-def _run_local_python(source):
+def _run_local_python(source, snapshot_json=""):
     lines = []
     remaining = 4000
     steps = 20_000
@@ -173,11 +173,26 @@ def _run_local_python(source):
         "print": emit, "range": _range, "abs": abs, "round": round,
         "min": min, "max": max, "len": len, "sum": sum,
     }
+    queried = set()
+
+    def read_local(key):
+        if type(key) is not str or key not in snapshot:
+            raise _OutsideSubset()
+        queried.add(key)
+        return snapshot[key]
+
     status, detail = "completed", ""
     previous_trace = sys.gettrace()
     try:
-        if len(source) > 4000:
+        if len(source) > 4000 or len(snapshot_json) > 4096:
             raise _OutsideSubset()
+        if snapshot_json:
+            snapshot = json.loads(snapshot_json)
+            if type(snapshot) is not dict or len(snapshot) > 12 or any(
+                type(value) not in (type(None), int, float, bool, str) for value in snapshot.values()
+            ):
+                raise _OutsideSubset()
+            allowed_builtins["read_local"] = read_local
         tree = ast.parse(source, filename="<local-python>")
         names = set(allowed_builtins)
         names.update(node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef))
@@ -188,9 +203,18 @@ def _run_local_python(source):
         builtins.exec(compiled, {
             "__builtins__": allowed_builtins, "_op": _op, "_format": _format, "_join": _join,
         })
+        if snapshot_json and not queried:
+            lines.clear()
+            status = "failed"
+            detail = "代码没有读取本机数据。请以本机查询卡片上的数值为准。"
     except _OutsideSubset:
-        status = "requires_manual"
-        detail = "超出自动执行范围。检查代码后，可在代码块手动运行。"
+        if snapshot_json:
+            lines.clear()
+            status = "failed"
+            detail = "代码超出了本次只读查询范围。请以本机查询卡片上的数值为准。"
+        else:
+            status = "requires_manual"
+            detail = "超出自动执行范围。检查代码后，可在代码块手动运行。"
     except (_LimitExceeded, RecursionError, OverflowError):
         status = "failed"
         detail = "已达到本地计算或输出上限。"
@@ -200,6 +224,8 @@ def _run_local_python(source):
     finally:
         sys.settrace(previous_trace)
 
+    if snapshot_json and status != "completed":
+        lines.clear()
     output = "\n".join(lines)
     if detail:
         output = (output + "\n\n" if output else "") + detail

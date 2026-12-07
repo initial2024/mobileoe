@@ -13,7 +13,7 @@
       Android.onFail(String(e));
     }
   }
-  window.runPy = async function (id, code, guard) {
+  window.runPy = async function (id, code, guard, snapshot) {
     const out = [];
     try {
       py.setStdout({ batched: function (s) { out.push(s); } });
@@ -22,10 +22,12 @@
         // Run the packaged validator before handing it the generated source as data.
         py.runPython(guard);
         py.globals.set("_mobilemoe_source", code);
+        py.globals.set("_mobilemoe_snapshot", snapshot === undefined ? "" : snapshot);
         try {
-          Android.onResult(id, py.runPython("_run_local_python(_mobilemoe_source)"));
+          Android.onResult(id, py.runPython("_run_local_python(_mobilemoe_source, _mobilemoe_snapshot)"));
         } finally {
           py.globals.delete("_mobilemoe_source");
+          py.globals.delete("_mobilemoe_snapshot");
         }
         return;
       }

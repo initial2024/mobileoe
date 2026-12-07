@@ -218,12 +218,12 @@ class CodeRunner(private val context: Context) {
     fun pythonInstalled(): Boolean = pythonInstalledFlag
 
     /** Call on the dedicated chat runner so manual Python variables are isolated. */
-    internal suspend fun runRequestedPython(code: String): LocalCodeRun = gate.withLock {
+    internal suspend fun runRequestedPython(code: String, snapshot: String? = null): LocalCodeRun = gate.withLock {
         try {
             val guard = withContext(Dispatchers.IO) {
                 context.assets.open("local_python.py").bufferedReader().use { it.readText() }
             }
-            val raw = runPython(code, guard)
+            val raw = runPython(code, guard, snapshot)
             val execution = runCatching { LocalCodeRun.fromJson(JSONObject(raw)) }.getOrNull()
             execution ?: LocalCodeRun(CodeRunStatus.FAILED, CodeRunnerLogic.cap(raw, 4000))
         } catch (e: CancellationException) {
@@ -433,7 +433,7 @@ class CodeRunner(private val context: Context) {
         false
     }
 
-    private suspend fun runPython(code: String, guard: String? = null): String = withContext(Dispatchers.Main) {
+    private suspend fun runPython(code: String, guard: String? = null, snapshot: String? = null): String = withContext(Dispatchers.Main) {
         if (!pythonInstalled()) {
             return@withContext "Python 运行时（Pyodide）还没有安装。\n" +
                 "把 Pyodide 核心文件放进 app/src/main/assets/pyodide/ 后重新构建（GitHub Actions 会自动下载，详见 README）。"
@@ -452,7 +452,8 @@ class CodeRunner(private val context: Context) {
             val id = nextId.getAndIncrement()
             val d = CompletableDeferred<String>()
             pending[id] = d
-            val extra = if (guard == null) "" else "," + CodeRunnerLogic.jsQuote(guard)
+            val extra = if (guard == null) "" else "," + CodeRunnerLogic.jsQuote(guard) +
+                (snapshot?.let { "," + CodeRunnerLogic.jsQuote(it) } ?: "")
             pyView?.evaluateJavascript("runPy(" + id + "," + CodeRunnerLogic.jsQuote(code) + extra + ")", null)
             val out = withTimeoutOrNull(PY_RUN_TIMEOUT_MS) { d.await() }
             if (out == null) {
