@@ -84,6 +84,12 @@ fun SettingsScreen(onBack: () -> Unit) {
             ChoiceChips(options = listOf(true to "简体中文优先", false to "模型默认"), selected = s.preferChineseReplies) { value ->
                 app.settings.update { it.copy(preferChineseReplies = value) }
             }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("重复生成时自动停止", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                Switch(checked = s.stopOnRepetition, onCheckedChange = { enabled ->
+                    app.settings.update { it.copy(stopOnRepetition = enabled) }
+                })
+            }
 
             SliderSetting(
                 label = "温度（temperature）",

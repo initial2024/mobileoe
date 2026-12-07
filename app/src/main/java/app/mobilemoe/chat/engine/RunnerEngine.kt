@@ -29,7 +29,8 @@ data class GenerateRequest(
     val extraArgs: List<String>,
     /** Text that ends the reply (the runner also prints the EOS token text, e.g. "<|eot|>"). */
     val stopSequences: List<String>,
-    val privateRun: Boolean = false
+    val privateRun: Boolean = false,
+    val stopOnRepetition: Boolean = false
 )
 
 data class GenerateResult(
@@ -39,7 +40,9 @@ data class GenerateResult(
     /** Human readable failure reason, null when the run was fine (or cancelled by the user). */
     val error: String?,
     val stderrTail: String,
-    val sawOutput: Boolean
+    val sawOutput: Boolean,
+    /** Number of decoded UTF-16 characters to preserve when repetition was detected. */
+    val repetitionCutoff: Int? = null
 )
 
 /**
@@ -174,13 +177,26 @@ class RunnerEngine(private val context: Context) {
                 var watchdogStarted = false
                 var sawOutput = false
                 var firstTextSec: Double? = null
+                val repetition = if (req.stopOnRepetition) RepetitionGuard() else null
+                var repetitionCutoff: Int? = null
+                var sentChars = 0
+                fun stopRepetition(retain: Int) {
+                    repetitionCutoff = retain
+                    killedByUs.set(true)
+                    runCatching { proc.destroyForcibly() }
+                }
                 fun publish(text: String) {
-                    if (text.isEmpty()) return
+                    if (text.isEmpty() || repetitionCutoff != null) return
+                    val cutoff = if (cancelFlag.get()) null else repetition?.accept(text)
+                    if (cutoff != null) stopRepetition(cutoff)
+                    val output = if (cutoff == null) text else text.take((cutoff - sentChars).coerceIn(0, text.length))
+                    if (output.isEmpty()) return
                     if (!sawOutput) {
                         sawOutput = true
                         firstTextSec = (SystemClock.elapsedRealtimeNanos() - requestStarted) / 1_000_000_000.0
                     }
-                    onDelta(text)
+                    sentChars += output.length
+                    onDelta(output)
                 }
                 val buf = ByteArray(8192)
                 val head = ByteArrayOutputStream()
@@ -191,6 +207,7 @@ class RunnerEngine(private val context: Context) {
                         if (n < 0) break
                         if (!req.privateRun && head.size() < HEAD_BYTES) head.write(buf, 0, minOf(n, HEAD_BYTES - head.size()))
                         publish(parser.feed(buf, n))
+                        if (repetitionCutoff != null) break
                         if (parser.stopped && !watchdogStarted) {
                             watchdogStarted = true
                             // After the EOS token the runner exits on its own; if the stop sequence
@@ -213,6 +230,9 @@ class RunnerEngine(private val context: Context) {
                 }
 
                 publish(parser.finish())
+                if (repetitionCutoff == null && !cancelFlag.get()) {
+                    repetition?.finish()?.let(::stopRepetition)
+                }
 
                 val exit = try {
                     proc.waitFor()
@@ -241,10 +261,10 @@ class RunnerEngine(private val context: Context) {
                 if (!req.privateRun) {
                     _lastLog.value = buildLog(
                         cmd, req, exit, cancelled, killedByUs.get(), parser, stats,
-                        head.toByteArray(), stderrTail, startedAtMs
+                        head.toByteArray(), stderrTail, startedAtMs, repetitionCutoff
                     )
                 }
-                GenerateResult(stats, exit, cancelled, error, stderrTail, sawOutput)
+                GenerateResult(stats, exit, cancelled, error, stderrTail, sawOutput, repetitionCutoff)
             } finally {
                 process?.let { if (it.isAlive) it.destroyForcibly() }
                 process = null
@@ -340,7 +360,8 @@ class RunnerEngine(private val context: Context) {
         stats: GenStats?,
         head: ByteArray,
         stderrTail: String,
-        startedAtMs: Long
+        startedAtMs: Long,
+        repetitionCutoff: Int?
     ): String {
         val sb = StringBuilder()
         sb.append("命令：").append(cmd.joinToString(" ")).append('\n')
@@ -350,6 +371,7 @@ class RunnerEngine(private val context: Context) {
             .append("   被引擎终止：").append(killedByUs).append('\n')
         sb.append("回显识别：").append(parser.sawEcho)
             .append("   命中停止符：").append(parser.stopSequence ?: "（无）").append('\n')
+        if (repetitionCutoff != null) sb.append("检测到重复生成，保留前 ").append(repetitionCutoff).append(" 字符。\n")
         sb.append("耗时：").append(System.currentTimeMillis() - startedAtMs).append(" ms\n")
         if (stats != null) {
             stats.firstTextSec?.let {

@@ -34,7 +34,8 @@ data class AppSettings(
     /** How many of the newest messages stay word for word when the context is compressed. */
     val keepLastMessages: Int = 4,
     val showContextBar: Boolean = true,
-    val preferChineseReplies: Boolean = true
+    val preferChineseReplies: Boolean = true,
+    val stopOnRepetition: Boolean = true
 ) {
     fun template(): TemplateSpec =
         if (templateId == TemplatePresets.CUSTOM_ID) {
@@ -87,7 +88,8 @@ class SettingsStore(context: Context) {
             compressThreshold = prefs.getInt("compressThreshold", d.compressThreshold),
             keepLastMessages = prefs.getInt("keepLastMessages", d.keepLastMessages),
             showContextBar = prefs.getBoolean("showContextBar", d.showContextBar),
-            preferChineseReplies = prefs.getBoolean("preferChineseReplies", d.preferChineseReplies)
+            preferChineseReplies = prefs.getBoolean("preferChineseReplies", d.preferChineseReplies),
+            stopOnRepetition = prefs.getBoolean("stopOnRepetition", d.stopOnRepetition)
         )
     }
 
@@ -112,6 +114,7 @@ class SettingsStore(context: Context) {
             .putInt("keepLastMessages", s.keepLastMessages)
             .putBoolean("showContextBar", s.showContextBar)
             .putBoolean("preferChineseReplies", s.preferChineseReplies)
+            .putBoolean("stopOnRepetition", s.stopOnRepetition)
             .apply()
     }
 }

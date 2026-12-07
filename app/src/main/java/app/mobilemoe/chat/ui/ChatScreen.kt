@@ -85,6 +85,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mobilemoe.chat.Phase
 import app.mobilemoe.chat.attach.AttachState
 import app.mobilemoe.chat.engine.ContextHelper
+import app.mobilemoe.chat.engine.DeviceClock
 import app.mobilemoe.chat.engine.TopicContext
 import app.mobilemoe.chat.engine.TopicMode
 import app.mobilemoe.chat.R
@@ -777,7 +778,8 @@ private fun MessageItem(
                 }
                 if (isLast && !busy) {
                     TextButton(onClick = onRegenerate) {
-                        Text("重新生成", style = MaterialTheme.typography.labelMedium)
+                        Text(if (m.kind == DeviceClock.MESSAGE_KIND) "刷新" else "重新生成",
+                            style = MaterialTheme.typography.labelMedium)
                     }
                 }
 
@@ -802,10 +804,10 @@ private fun MessageItem(
 @Composable
 private fun EmptyState(hasModel: Boolean, onOpenModels: () -> Unit, onPick: (String) -> Unit) {
     val suggestions = listOf(
-        "你能做什么？",
+        "现在几点？",
         "用三句话解释什么是混合专家模型。",
         "写一个 Python 函数，判断字符串是不是回文。",
-        "帮我列一份明天的学习安排。"
+        "帮我安排明天的学习，最多 5 个时段，留出休息和睡眠。"
     )
     Column(
         modifier = Modifier
@@ -833,7 +835,10 @@ private fun EmptyState(hasModel: Boolean, onOpenModels: () -> Unit, onPick: (Str
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Spacer(Modifier.height(12.dp))
-                    Button(onClick = onOpenModels) { Text("获取模型") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = onOpenModels) { Text("获取模型") }
+                        TextButton(onClick = { onPick("现在几点？") }) { Text("查时间") }
+                    }
                 }
             }
         } else {
