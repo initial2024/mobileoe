@@ -769,10 +769,10 @@ private fun MessageItem(
 @Composable
 private fun EmptyState(hasModel: Boolean, onOpenModels: () -> Unit, onPick: (String) -> Unit) {
     val suggestions = listOf(
-        "Who are you?",
-        "Explain what a Mixture-of-Experts model is in 3 sentences.",
-        "Write a Python function that checks whether a string is a palindrome.",
-        "Give me three tips for sleeping better."
+        "你能做什么？",
+        "用三句话解释什么是混合专家模型。",
+        "写一个 Python 函数，判断字符串是不是回文。",
+        "帮我列一份明天的学习安排。"
     )
     Column(
         modifier = Modifier

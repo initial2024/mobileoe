@@ -33,7 +33,8 @@ data class AppSettings(
     val compressThreshold: Int = 85,
     /** How many of the newest messages stay word for word when the context is compressed. */
     val keepLastMessages: Int = 4,
-    val showContextBar: Boolean = true
+    val showContextBar: Boolean = true,
+    val preferChineseReplies: Boolean = true
 ) {
     fun template(): TemplateSpec =
         if (templateId == TemplatePresets.CUSTOM_ID) {
@@ -85,7 +86,8 @@ class SettingsStore(context: Context) {
             autoCompress = prefs.getBoolean("autoCompress", d.autoCompress),
             compressThreshold = prefs.getInt("compressThreshold", d.compressThreshold),
             keepLastMessages = prefs.getInt("keepLastMessages", d.keepLastMessages),
-            showContextBar = prefs.getBoolean("showContextBar", d.showContextBar)
+            showContextBar = prefs.getBoolean("showContextBar", d.showContextBar),
+            preferChineseReplies = prefs.getBoolean("preferChineseReplies", d.preferChineseReplies)
         )
     }
 
@@ -109,6 +111,7 @@ class SettingsStore(context: Context) {
             .putInt("compressThreshold", s.compressThreshold)
             .putInt("keepLastMessages", s.keepLastMessages)
             .putBoolean("showContextBar", s.showContextBar)
+            .putBoolean("preferChineseReplies", s.preferChineseReplies)
             .apply()
     }
 }

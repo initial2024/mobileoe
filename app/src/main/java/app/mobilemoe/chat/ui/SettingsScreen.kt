@@ -43,6 +43,7 @@ import app.mobilemoe.chat.data.AppSettings
 import app.mobilemoe.chat.data.ChatMessage
 import app.mobilemoe.chat.data.Role
 import app.mobilemoe.chat.data.TemplatePresets
+import app.mobilemoe.chat.engine.ContextHelper
 import app.mobilemoe.chat.engine.Esc
 import app.mobilemoe.chat.engine.PromptBuilder
 import app.mobilemoe.chat.moe
@@ -78,6 +79,11 @@ fun SettingsScreen(onBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             SectionTitle("生成")
+
+            Text("回复语言", style = MaterialTheme.typography.bodyMedium)
+            ChoiceChips(options = listOf(true to "简体中文优先", false to "模型默认"), selected = s.preferChineseReplies) { value ->
+                app.settings.update { it.copy(preferChineseReplies = value) }
+            }
 
             SliderSetting(
                 label = "温度（temperature）",
@@ -125,7 +131,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                     value = s.systemPrompt,
                     onValueChange = { v -> app.settings.update { it.copy(systemPrompt = v) } },
                     modifier = Modifier.fillMaxWidth(),
-                    placeholder = { Text("留空 = 不发送 system 消息（与官方示例一致）") },
+                    placeholder = { Text("自定义角色或回答要求") },
                     minLines = 2,
                     maxLines = 6
                 )
@@ -194,8 +200,8 @@ fun SettingsScreen(onBack: () -> Unit) {
 
                 val preview = PromptBuilder.render(
                     s.template(),
-                    s.systemPrompt,
-                    listOf(ChatMessage(role = Role.USER, content = "Hello!"))
+                    ContextHelper.systemPrompt(s),
+                    listOf(ChatMessage(role = Role.USER, content = "你能做什么？"))
                 )
                 Text("提示词预览（\\n 表示换行）：", style = MaterialTheme.typography.labelMedium)
                 Surface(

@@ -16,6 +16,19 @@ import app.mobilemoe.chat.tools.BuiltinTools
 
 /** Glue between the conversation data and the Java helpers for token usage and context compression. */
 object ContextHelper {
+    private const val CHINESE_REPLY_DEFAULT = "默认用简体中文回答。 " +
+        "Use Simplified Chinese by default. Honor explicit response languages and translation targets. " +
+        "Preserve quotations and code."
+
+    /** The configured system text follows the default, so specific language instructions can override it. */
+    fun systemPrompt(s: AppSettings): String {
+        val spec = s.template()
+        if (!s.preferChineseReplies || (spec.systemPrefix.isEmpty() && spec.systemSuffix.isEmpty())) {
+            return s.systemPrompt
+        }
+        return PromptBuilder.composeSystem(CHINESE_REPLY_DEFAULT, s.systemPrompt)
+    }
+
     fun format(spec: TemplateSpec): PromptFormat = PromptFormat(
         spec.bos, spec.systemPrefix, spec.systemSuffix, spec.userPrefix, spec.userSuffix,
         spec.assistantPrefix, spec.assistantSuffix, spec.generationPrefix
@@ -64,7 +77,7 @@ object ContextHelper {
             PromptBuilder.ATTACHMENT_EVIDENCE
         } else ""
         return ContextUsage.compute(
-            format(s.template()), s.systemPrompt, PromptBuilder.composeSystem(extraSystem(s), evidence), conv?.summary ?: "",
+            format(s.template()), systemPrompt(s), PromptBuilder.composeSystem(extraSystem(s), evidence), conv?.summary ?: "",
             turns(sendable, budget), pendingBlock, pendingText, s.contextTokens, s.maxNewTokens, TokenEstimator.counter
         )
     }

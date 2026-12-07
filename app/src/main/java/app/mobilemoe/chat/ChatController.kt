@@ -305,7 +305,7 @@ class ChatController(private val moe: MoEApp) {
         val fmt = ContextHelper.format(spec)
         val turns = ContextHelper.turns(sendable, ContextHelper.attachBudget(s))
         val plan = ContextCompressor.plan(
-            fmt, s.systemPrompt, ContextHelper.extraSystem(s), conv.summary, turns,
+            fmt, ContextHelper.systemPrompt(s), ContextHelper.extraSystem(s), conv.summary, turns,
             s.contextTokens, s.maxNewTokens, s.keepLastMessages, TokenEstimator.counter
         )
         if (!plan.worthIt()) {
@@ -455,7 +455,7 @@ class ChatController(private val moe: MoEApp) {
         val spec = s.template()
         val budget = ContextHelper.promptBudget(s)
         val instructions = if (localRequest == null) ContextHelper.extraSystem(s) else LocalPythonRequest.SYSTEM
-        val built = PromptBuilder.build(spec, s.systemPrompt, history, budget, conv.summary, instructions)
+        val built = PromptBuilder.build(spec, ContextHelper.systemPrompt(s), history, budget, conv.summary, instructions)
         val stops: List<String> = if (registry != null) spec.stops + ToolRegistry.stops().toList() else spec.stops
 
         val req = GenerateRequest(

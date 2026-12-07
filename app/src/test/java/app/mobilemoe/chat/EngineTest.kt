@@ -1,10 +1,12 @@
 package app.mobilemoe.chat
 
 import app.mobilemoe.chat.data.AttachmentRef
+import app.mobilemoe.chat.data.AppSettings
 import app.mobilemoe.chat.data.ChatMessage
 import app.mobilemoe.chat.data.Role
 import app.mobilemoe.chat.data.TemplatePresets
 import app.mobilemoe.chat.engine.Esc
+import app.mobilemoe.chat.engine.ContextHelper
 import app.mobilemoe.chat.engine.PromptBuilder
 import app.mobilemoe.chat.engine.StatsParser
 import app.mobilemoe.chat.engine.StreamParser
@@ -43,6 +45,31 @@ class EngineTest {
         val r = PromptBuilder.build(TemplatePresets.MOBILEMOE.spec, "", msgs, 8192)
         assertEquals(prompt, r.text)
         assertEquals(0, r.droppedMessages)
+    }
+
+    @Test
+    fun chatDefaultsToChineseAndKeepsTheRequestedTargetLanguage() {
+        val settings = AppSettings()
+        val request = "请翻译成英文：实验结果与预期一致。"
+        val spec = settings.template()
+        val input = listOf(ChatMessage(role = Role.USER, content = request))
+        val rendered = PromptBuilder.build(spec, ContextHelper.systemPrompt(settings), input, 8192).text
+        assertTrue(rendered.startsWith(spec.bos + spec.systemPrefix + "默认用简体中文回答。"))
+        assertTrue(rendered.contains("Honor explicit response languages and translation targets."))
+        assertTrue(rendered.contains(spec.userPrefix + request + spec.userSuffix))
+    }
+
+    @Test
+    fun modelDefaultAndCustomPromptsKeepTheirExpectedBehavior() {
+        val modelDefault = AppSettings(preferChineseReplies = false)
+        val messages = listOf(ChatMessage(role = Role.USER, content = "Who are you?"))
+        val rendered = PromptBuilder.build(modelDefault.template(), ContextHelper.systemPrompt(modelDefault), messages, 8192)
+        assertEquals(prompt, rendered.text)
+        val custom = "Always answer in English."
+        assertTrue(ContextHelper.systemPrompt(AppSettings(systemPrompt = custom)).endsWith("\n\n" + custom))
+        val noSystemTemplate = AppSettings(templateId = TemplatePresets.CUSTOM_ID,
+            customTemplate = TemplatePresets.MOBILEMOE.spec.copy(systemPrefix = "", systemSuffix = ""))
+        assertEquals("", ContextHelper.systemPrompt(noSystemTemplate))
     }
 
     @Test
