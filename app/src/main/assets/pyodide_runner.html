@@ -13,11 +13,22 @@
       Android.onFail(String(e));
     }
   }
-  window.runPy = async function (id, code) {
+  window.runPy = async function (id, code, guard) {
     const out = [];
     try {
       py.setStdout({ batched: function (s) { out.push(s); } });
       py.setStderr({ batched: function (s) { out.push(s); } });
+      if (guard !== undefined) {
+        // Run the packaged validator before handing it the generated source as data.
+        py.runPython(guard);
+        py.globals.set("_mobilemoe_source", code);
+        try {
+          Android.onResult(id, py.runPython("_run_local_python(_mobilemoe_source)"));
+        } finally {
+          py.globals.delete("_mobilemoe_source");
+        }
+        return;
+      }
       const r = await py.runPythonAsync(code);
       if (r !== undefined && r !== null) out.push(String(r));
     } catch (e) {

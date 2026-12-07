@@ -89,6 +89,7 @@ import app.mobilemoe.chat.R
 import app.mobilemoe.chat.data.ChatMessage
 import app.mobilemoe.chat.data.Conversation
 import app.mobilemoe.chat.data.Role
+import app.mobilemoe.chat.exec.LocalPythonRequest
 import app.mobilemoe.chat.moe
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -123,6 +124,8 @@ fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit) {
     val sorted = remember(all) { all.sortedByDescending { it.updatedAt } }
 
     var input by rememberSaveable { mutableStateOf("") }
+    val requestedRun = remember(input) { LocalPythonRequest.fromTypedText(input) != null }
+    var calculatorOpen by rememberSaveable { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<Conversation?>(null) }
     var renameText by remember { mutableStateOf("") }
@@ -206,7 +209,11 @@ fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit) {
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = if (generating) "$modelLabel · 生成中" else modelLabel,
+                                text = when {
+                                    phase == Phase.RUNNING_CODE && currentId == generatingId -> "$modelLabel · 执行中"
+                                    generating -> "$modelLabel · 生成中"
+                                    else -> modelLabel
+                                },
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.labelSmall,
@@ -371,7 +378,19 @@ fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit) {
                 if (settings.showContextBar) {
                     ContextMeter(usage, settings.compressThreshold, compressing) { contextDialog = true }
                 }
-                AttachmentBar(pending, app.attachments::remove)
+                AttachmentBar(
+                    pending,
+                    app.attachments::remove,
+                    onFill = if (!generating && input.isBlank()) ({ prompt -> input = prompt }) else null
+                )
+                if (requestedRun && !generating) {
+                    Text(
+                        text = "发送后由本机运行 Python",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(start = 16.dp, top = 4.dp)
+                    )
+                }
                 InputBar(
                     value = input,
                     onValueChange = { input = it },
@@ -383,6 +402,7 @@ fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit) {
                         if (controller.send(input)) input = ""
                     },
                     onStop = { controller.stop() },
+                    onCalculator = { calculatorOpen = true },
                     onMic = {
                         if (voiceMode == VoiceManager.Mode.LISTENING) {
                             voice.stopListening()
@@ -395,6 +415,15 @@ fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit) {
         }
     }
 
+    if (calculatorOpen) {
+        QuickCalculatorDialog(
+            onDismiss = { calculatorOpen = false },
+            onInsert = { equation ->
+                input = listOf(input.trim(), equation).filter { it.isNotEmpty() }.joinToString("\n")
+                calculatorOpen = false
+            }
+        )
+    }
     if (contextDialog) ContextDialog(usage, current, generating, compressing, app.calibrator,
         { smart -> controller.compress(smart); contextDialog = false }, { contextDialog = false })
 
@@ -673,7 +702,17 @@ private fun MessageItem(
                 }
             }
         } else {
-            SelectionContainer { MarkdownText(m.content) }
+            SelectionContainer { MarkdownText(m.content, canRunCode = !streaming, localRun = m.codeRun) }
+            if (streaming && phase == Phase.RUNNING_CODE) {
+                Row(
+                    modifier = Modifier.padding(top = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text("本机 Python 执行中…", style = MaterialTheme.typography.labelMedium)
+                }
+            }
         }
 
         val note = m.note
@@ -795,6 +834,7 @@ private fun InputBar(
     listening: Boolean,
     onSend: () -> Unit,
     onStop: () -> Unit,
+    onCalculator: () -> Unit,
     onMic: () -> Unit
 ) {
     Surface(tonalElevation = 3.dp) {
@@ -804,7 +844,7 @@ private fun InputBar(
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.Bottom
         ) {
-            AttachButton(enabled = !generating)
+            AttachButton(enabled = !generating, onCalculator = onCalculator)
             OutlinedTextField(
                 value = value,
                 onValueChange = onValueChange,

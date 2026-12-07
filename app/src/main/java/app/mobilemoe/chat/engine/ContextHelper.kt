@@ -38,7 +38,8 @@ object ContextHelper {
         val out = ArrayList<Turn>()
         for (m in sendable) {
             val block = if (m.role == Role.USER) PromptBuilder.attachmentBlock(m, perMessage) else ""
-            out.add(Turn(m.role == Role.USER, m.content.trim(), block))
+            val text = if (m.role == Role.ASSISTANT) PromptBuilder.assistantContent(m) else m.content.trim()
+            out.add(Turn(m.role == Role.USER, text, block))
         }
         return out
     }

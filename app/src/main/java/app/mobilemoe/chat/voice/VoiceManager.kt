@@ -375,7 +375,7 @@ class VoiceManager(private val moe: MoEApp) {
         if (!_voiceChat.value) return
         listen { text ->
             emptyRetries = 0
-            moe.controller.send(text)
+            moe.controller.send(text, allowLocalExecution = false)
             // send() refuses (no model, a run in progress ...): leave voice mode, the reason is shown by the chat screen
             if (!moe.controller.generating.value) exitVoiceChat(null)
         }

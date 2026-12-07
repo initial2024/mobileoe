@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -945,6 +946,47 @@ class FetchPyodideTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout)
             for n in names:
                 self.assertEqual(read(os.path.join(d, "app", "src", "main", "assets", "pyodide", n)), "x-" + n)
+
+
+class LocalPythonGuardTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        path = os.path.join(REPO, "app", "src", "main", "assets", "local_python.py")
+        cls.run_code = staticmethod(runpy.run_path(path)["_run_local_python"])
+
+    def test_actually_executes_functions_and_bounded_arithmetic(self):
+        result = json.loads(self.run_code("def add(a, b):\n    return a + b\nprint(add(5, 3))"))
+        self.assertEqual({"status": "completed", "output": "8"}, result)
+        result = json.loads(self.run_code("s = 0\nfor i in range(4):\n    s += i\nprint(f'{s/4:.2f}')"))
+        self.assertEqual({"status": "completed", "output": "1.50"}, result)
+
+    def test_requires_manual_review_for_capabilities_outside_subset(self):
+        for code in (
+            "print(8)\nimport js", "open('secret.txt')", "print((1).__class__)",
+            "import os", "eval('2+2')", "print(f'{1:2000000f}')",
+        ):
+            with self.subTest(code=code):
+                result = json.loads(self.run_code(code))
+                self.assertEqual("requires_manual", result["status"])
+                self.assertFalse(result["output"].startswith("8"))
+
+    def test_bounds_loops_output_and_memory_growth(self):
+        for code in (
+            "for i in range(100000000):\n    pass",
+            "for i in range(1000):\n    for j in range(1000):\n        pass",
+            "for i in range(1000):\n    print(123456)",
+            "x = '文字'\nfor i in range(1000):\n    x = f'{x}{x}'",
+            "print(2 ** 10000)",
+        ):
+            with self.subTest(code=code):
+                self.assertEqual("failed", json.loads(self.run_code(code))["status"])
+
+    def test_each_run_has_fresh_names_and_reports_runtime_errors(self):
+        self.assertEqual("completed", json.loads(self.run_code("n = 8"))["status"])
+        result = json.loads(self.run_code("print(n)"))
+        self.assertEqual("failed", result["status"])
+        self.assertIn("NameError", result["output"])
+        self.assertEqual("failed", json.loads(self.run_code("print(1 / 0)"))["status"])
 
 
 if __name__ == "__main__":

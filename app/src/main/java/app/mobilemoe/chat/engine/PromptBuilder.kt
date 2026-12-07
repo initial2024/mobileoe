@@ -93,13 +93,19 @@ object PromptBuilder {
         for (m in messages) {
             when (m.role) {
                 Role.USER -> sb.append(spec.userPrefix).append(userContent(m, perMessage)).append(spec.userSuffix)
-                Role.ASSISTANT -> sb.append(spec.assistantPrefix).append(m.content.trim()).append(spec.assistantSuffix)
+                Role.ASSISTANT -> sb.append(spec.assistantPrefix).append(assistantContent(m)).append(spec.assistantSuffix)
                 Role.SYSTEM -> {
                 }
             }
         }
         sb.append(spec.generationPrefix)
         return sb.toString()
+    }
+
+    internal fun assistantContent(m: ChatMessage): String {
+        val text = m.content.trim()
+        val run = m.codeRun ?: return text
+        return text + "\n\n[Local Python execution: ${run.status.name}]\n" + run.output.take(1200)
     }
 
     /** The attachment text of one message, shortened to its share of the budget ("" if it has none). */

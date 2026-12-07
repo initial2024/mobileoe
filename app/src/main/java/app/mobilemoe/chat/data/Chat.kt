@@ -70,6 +70,23 @@ data class AttachmentRef(
     }
 }
 
+enum class CodeRunStatus {
+    COMPLETED, REQUIRES_MANUAL, FAILED, STOPPED;
+
+    companion object {
+        fun parse(text: String): CodeRunStatus? = entries.firstOrNull { it.name.equals(text, ignoreCase = true) }
+    }
+}
+
+data class LocalCodeRun(val status: CodeRunStatus, val output: String) {
+    fun toJson(): JSONObject = JSONObject().put("status", status.name).put("output", output)
+
+    companion object {
+        fun fromJson(o: JSONObject): LocalCodeRun? =
+            CodeRunStatus.parse(o.optString("status"))?.let { LocalCodeRun(it, o.optString("output")) }
+    }
+}
+
 data class ChatMessage(
     val id: String = UUID.randomUUID().toString(),
     val role: Role,
@@ -85,7 +102,8 @@ data class ChatMessage(
     /** true = folded into the conversation summary: still shown, no longer sent to the model. */
     val folded: Boolean = false,
     /** "" for a normal message, "tool_call" (assistant turn that called a tool) or "tool_result" (synthetic user turn). */
-    val kind: String = ""
+    val kind: String = "",
+    val codeRun: LocalCodeRun? = null
 ) {
     fun toJson(): JSONObject {
         val o = JSONObject()
@@ -106,6 +124,7 @@ data class ChatMessage(
         }
         if (folded) o.put("folded", true)
         if (kind.isNotEmpty()) o.put("kind", kind)
+        codeRun?.let { o.put("codeRun", it.toJson()) }
         return o
     }
 
@@ -134,7 +153,8 @@ data class ChatMessage(
                 error = if (o.has("error")) o.optString("error") else null,
                 attachments = atts,
                 folded = o.optBoolean("folded", false),
-                kind = o.optString("kind", "")
+                kind = o.optString("kind", ""),
+                codeRun = o.optJSONObject("codeRun")?.let { LocalCodeRun.fromJson(it) }
             )
         }
     }

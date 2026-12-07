@@ -39,6 +39,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.mobilemoe.chat.data.CodeRunStatus
+import app.mobilemoe.chat.data.LocalCodeRun
 import app.mobilemoe.chat.moe
 import kotlinx.coroutines.launch
 
@@ -49,7 +51,7 @@ import kotlinx.coroutines.launch
 // ---------------------------------------------------------------------------------------------
 
 sealed interface MdBlock {
-    data class Code(val lang: String, val code: String) : MdBlock
+    data class Code(val lang: String, val code: String, val closed: Boolean) : MdBlock
     data class Heading(val level: Int, val text: String) : MdBlock
     data class Item(val indent: Int, val marker: String, val text: String) : MdBlock
     data class Para(val text: String) : MdBlock
@@ -91,7 +93,7 @@ fun parseMarkdown(src: String): List<MdBlock> {
                 first = false
                 i++
             }
-            out.add(MdBlock.Code(lang, code.toString()))
+            out.add(MdBlock.Code(lang, code.toString(), i < lines.size && lines[i].trim() == "```"))
             i++ // closing fence (or past the end while still streaming)
             continue
         }
@@ -214,7 +216,12 @@ fun buildInline(text: String, codeBg: Color, codeFg: Color): AnnotatedString =
     buildAnnotatedString { appendInline(text, codeBg, codeFg) }
 
 @Composable
-fun MarkdownText(text: String, modifier: Modifier = Modifier) {
+fun MarkdownText(
+    text: String,
+    modifier: Modifier = Modifier,
+    canRunCode: Boolean = true,
+    localRun: LocalCodeRun? = null
+) {
     val blocks = remember(text) { parseMarkdown(text) }
     val cs = MaterialTheme.colorScheme
     val codeBg = cs.surfaceVariant
@@ -223,7 +230,7 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier) {
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         for (b in blocks) {
             when (b) {
-                is MdBlock.Code -> CodeBlock(b.lang, b.code)
+                is MdBlock.Code -> CodeBlock(b.lang, b.code, b.closed && canRunCode, localRun)
 
                 is MdBlock.Heading -> {
                     val style = when (b.level) {
@@ -276,7 +283,7 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun CodeBlock(lang: String, code: String) {
+private fun CodeBlock(lang: String, code: String, canRunCode: Boolean, localRun: LocalCodeRun?) {
     val context = LocalContext.current
     val cs = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
@@ -284,6 +291,8 @@ private fun CodeBlock(lang: String, code: String) {
     val runnable = remember(lang) { runner.supports(lang) }
     var output by remember(code) { mutableStateOf<String?>(null) }
     var running by remember(code) { mutableStateOf(false) }
+    var codeExpanded by remember(code) { mutableStateOf(false) }
+    val longCode = remember(code) { code.lineSequence().take(13).count() > 12 }
 
     Surface(
         shape = RoundedCornerShape(10.dp),
@@ -303,18 +312,28 @@ private fun CodeBlock(lang: String, code: String) {
                     color = cs.onSurfaceVariant,
                     modifier = Modifier.weight(1f)
                 )
-                if (runnable) {
+                if (runnable && canRunCode) {
                     TextButton(
                         enabled = !running,
                         onClick = {
                             running = true
                             scope.launch {
-                                output = runner.run(lang, code)
-                                running = false
+                                try {
+                                    output = runner.run(lang, code)
+                                } finally {
+                                    running = false
+                                }
                             }
                         }
                     ) {
-                        Text(if (running) "运行中…" else "运行", style = MaterialTheme.typography.labelSmall)
+                        Text(
+                            when {
+                                running -> "运行中…"
+                                localRun?.status == CodeRunStatus.COMPLETED -> "再运行"
+                                else -> "运行"
+                            },
+                            style = MaterialTheme.typography.labelSmall
+                        )
                     }
                 }
                 TextButton(onClick = { copyToClipboard(context, code) }) {
@@ -327,24 +346,46 @@ private fun CodeBlock(lang: String, code: String) {
                     .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
             ) {
                 Text(
-                    text = code,
+                    text = if (longCode && !codeExpanded) code.lineSequence().take(12).joinToString("\n") else code,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 13.sp,
                     lineHeight = 18.sp,
                     color = cs.onSurfaceVariant
                 )
             }
-            val out = output
+            if (longCode) {
+                TextButton(onClick = { codeExpanded = !codeExpanded }) {
+                    Text(if (codeExpanded) "收起代码" else "展开代码", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+            val out = output ?: localRun?.output
             if (out != null) {
                 HorizontalDivider()
-                Column(modifier = Modifier.padding(12.dp)) {
-                    Text("输出", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
+                val status = if (output == null) localRun?.status else null
+                val title = when (status) {
+                    CodeRunStatus.COMPLETED -> "本机运行结果"
+                    CodeRunStatus.REQUIRES_MANUAL -> "等待手动运行"
+                    CodeRunStatus.FAILED -> "运行失败"
+                    CodeRunStatus.STOPPED -> "已停止"
+                    null -> "输出"
+                }
+                var outputExpanded by remember(out) { mutableStateOf(false) }
+                val longOutput = remember(out) { out.length > 600 || out.lineSequence().take(9).count() > 8 }
+                val shown = if (longOutput && !outputExpanded) out.take(600).lineSequence().take(8).joinToString("\n") else out
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Text(title, style = MaterialTheme.typography.labelSmall,
+                        color = if (status == CodeRunStatus.FAILED) cs.error else cs.onSurfaceVariant)
                     Text(
-                        text = if (out.isBlank()) "（没有输出）" else out,
+                        text = if (shown.isBlank() && status != CodeRunStatus.STOPPED) "（没有输出）" else shown,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 12.sp,
                         color = cs.onSurface
                     )
+                    if (longOutput) {
+                        TextButton(onClick = { outputExpanded = !outputExpanded }) {
+                            Text(if (outputExpanded) "收起输出" else "展开输出", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
                 }
             }
         }

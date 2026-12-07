@@ -15,14 +15,19 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.webkit.WebViewAssetLoader
+import app.mobilemoe.chat.data.CodeRunStatus
+import app.mobilemoe.chat.data.LocalCodeRun
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import org.json.JSONObject
 
 /**
  * Pure helpers (no Android types) so they can be unit-tested on the JVM.
@@ -211,6 +216,24 @@ class CodeRunner(private val context: Context) {
     fun supports(lang: String): Boolean = CodeRunnerLogic.normalizeLang(lang) != null
 
     fun pythonInstalled(): Boolean = pythonInstalledFlag
+
+    /** Call on the dedicated chat runner so manual Python variables are isolated. */
+    internal suspend fun runRequestedPython(code: String): LocalCodeRun = gate.withLock {
+        try {
+            val guard = withContext(Dispatchers.IO) {
+                context.assets.open("local_python.py").bufferedReader().use { it.readText() }
+            }
+            val raw = runPython(code, guard)
+            val execution = runCatching { LocalCodeRun.fromJson(JSONObject(raw)) }.getOrNull()
+            execution ?: LocalCodeRun(CodeRunStatus.FAILED, CodeRunnerLogic.cap(raw, 4000))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            LocalCodeRun(CodeRunStatus.FAILED, "Python 运行时无法启动：" + (e.message ?: e.javaClass.simpleName))
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main) { resetPyNow() }
+        }
+    }
 
     /** Main-safe. Always returns text to show under the code block. */
     suspend fun run(lang: String, code: String): String = gate.withLock {
@@ -410,7 +433,7 @@ class CodeRunner(private val context: Context) {
         false
     }
 
-    private suspend fun runPython(code: String): String = withContext(Dispatchers.Main) {
+    private suspend fun runPython(code: String, guard: String? = null): String = withContext(Dispatchers.Main) {
         if (!pythonInstalled()) {
             return@withContext "Python 运行时（Pyodide）还没有安装。\n" +
                 "把 Pyodide 核心文件放进 app/src/main/assets/pyodide/ 后重新构建（GitHub Actions 会自动下载，详见 README）。"
@@ -429,7 +452,8 @@ class CodeRunner(private val context: Context) {
             val id = nextId.getAndIncrement()
             val d = CompletableDeferred<String>()
             pending[id] = d
-            pyView?.evaluateJavascript("runPy(" + id + "," + CodeRunnerLogic.jsQuote(code) + ")", null)
+            val extra = if (guard == null) "" else "," + CodeRunnerLogic.jsQuote(guard)
+            pyView?.evaluateJavascript("runPy(" + id + "," + CodeRunnerLogic.jsQuote(code) + extra + ")", null)
             val out = withTimeoutOrNull(PY_RUN_TIMEOUT_MS) { d.await() }
             if (out == null) {
                 pending.remove(id)
@@ -437,6 +461,9 @@ class CodeRunner(private val context: Context) {
                 return@withContext "（运行超过 ${PY_RUN_TIMEOUT_MS / 1000} 秒，已终止；Python 解释器已重置）"
             }
             return@withContext out
+        } catch (e: CancellationException) {
+            resetPyNow()
+            throw e
         } catch (e: Exception) {
             val detail = diagnostics()
             resetPyNow()

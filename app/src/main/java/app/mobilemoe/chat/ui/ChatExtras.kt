@@ -24,6 +24,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -46,6 +47,7 @@ import app.mobilemoe.chat.data.Conversation
 import app.mobilemoe.chat.moe
 import app.mobilemoe.chat.tokens.ContextUsage
 import app.mobilemoe.chat.tokens.TokenCalibrator
+import app.mobilemoe.chat.tools.Calculator
 import app.mobilemoe.chat.tools.ToolRegistry
 
 @Composable
@@ -124,7 +126,7 @@ internal fun ContextDialog(
 }
 
 @Composable
-internal fun AttachButton(enabled: Boolean) {
+internal fun AttachButton(enabled: Boolean, onCalculator: () -> Unit) {
     val manager = LocalContext.current.moe.attachments
     var expanded by remember { mutableStateOf(false) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
@@ -132,7 +134,7 @@ internal fun AttachButton(enabled: Boolean) {
     }
     Box {
         IconButton(enabled = enabled, onClick = { expanded = true }) {
-            Icon(Icons.Filled.Add, contentDescription = "添加附件")
+            Icon(Icons.Filled.Add, contentDescription = "附件与本机计算")
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             DropdownMenuItem(text = { Text("文件") }, onClick = {
@@ -147,12 +149,73 @@ internal fun AttachButton(enabled: Boolean) {
                 expanded = false
                 launcher.launch(arrayOf("*/*"))
             })
+            DropdownMenuItem(text = { Text("本机计算") }, onClick = {
+                expanded = false
+                onCalculator()
+            })
         }
     }
 }
 
 @Composable
-internal fun AttachmentBar(items: List<PendingAttachment>, onRemove: (Long) -> Unit) {
+internal fun QuickCalculatorDialog(onDismiss: () -> Unit, onInsert: (String) -> Unit) {
+    val context = LocalContext.current
+    var expression by rememberSaveable { mutableStateOf("") }
+    var result by rememberSaveable { mutableStateOf<String?>(null) }
+    var invalid by rememberSaveable { mutableStateOf(false) }
+    val number = result
+    fun calculate() {
+        try {
+            result = Calculator.format(Calculator.eval(expression))
+            invalid = false
+        } catch (_: IllegalArgumentException) {
+            result = null
+            invalid = true
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("本机计算") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = expression,
+                    onValueChange = {
+                        if (it.length <= 500) {
+                            expression = it
+                            result = null
+                            invalid = false
+                        }
+                    },
+                    label = { Text("表达式") },
+                    placeholder = { Text("(0.42 + 0.47 + 0.46) / 3") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    isError = invalid,
+                    supportingText = if (invalid) ({ Text("请检查表达式、括号和除数。") }) else null
+                )
+                if (number != null) {
+                    SelectionContainer { Text(number, style = MaterialTheme.typography.headlineSmall) }
+                    Row {
+                        TextButton(onClick = { copyToClipboard(context, number) }) { Text("复制") }
+                        TextButton(onClick = {
+                            onInsert(expression.trim().trimEnd('=').trimEnd() + " = " + number)
+                        }) { Text("插入对话") }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { calculate() }, enabled = expression.isNotBlank()) { Text("计算") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("关闭") } }
+    )
+}
+
+@Composable
+internal fun AttachmentBar(
+    items: List<PendingAttachment>,
+    onRemove: (Long) -> Unit,
+    onFill: ((String) -> Unit)? = null
+) {
     if (items.isEmpty()) return
     var preview by remember { mutableStateOf<PendingAttachment?>(null) }
     Column(Modifier.padding(horizontal = 12.dp)) {
@@ -184,6 +247,16 @@ internal fun AttachmentBar(items: List<PendingAttachment>, onRemove: (Long) -> U
                         }
                     }
                 }
+            }
+        }
+        if (onFill != null && items.any { it.state == AttachState.READY && it.text.isNotBlank() }) {
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                TextButton(onClick = {
+                    onFill("从附件原文提取关键数值。逐项列出名称、数值、单位及对应原句。缺少的内容请标为原文未提供。")
+                }) { Text("提取数值", style = MaterialTheme.typography.labelSmall) }
+                TextButton(onClick = {
+                    onFill("用三条总结附件要点，每条附上支持该要点的原句。看不清或原文未提供的内容请标明。")
+                }) { Text("带出处摘要", style = MaterialTheme.typography.labelSmall) }
             }
         }
         val failure = items.firstOrNull { it.state == AttachState.FAILED }
