@@ -1,0 +1,110 @@
+name: Private candidate signing check
+
+on:
+  push:
+    branches: [codex/mobilemoe-private-sign-0bfa51f]
+
+permissions:
+  contents: read
+
+jobs:
+  private-candidate:
+    if: github.repository == 'initial2024/mobileoe' && github.ref_name == 'codex/mobilemoe-private-sign-0bfa51f'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 0bfa51fda721118efaf4a8110d23807a4b54c895
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+          cache-provider: basic
+
+      - name: Build the unsigned candidate
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 0bfa51fda721118efaf4a8110d23807a4b54c895
+          python3 tools/check_import.py
+          bash tools/ci/fetch_pyodide.sh v0.26.4
+          test -s app/src/main/assets/pyodide/pyodide.asm.wasm
+          gradle :app:testDebugUnitTest :app:lintRelease :app:assembleRelease \
+            --console=plain -Pmoe.versionCode="$(git rev-list --count HEAD)" -Pmoe.versionName=1.0.0
+
+      - name: Verify the configured permanent certificate
+        id: signer
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          REQUIRE_RELEASE_KEY: 'true'
+        shell: bash
+        run: |
+          unsigned=app/build/outputs/apk/release/app-release-unsigned.apk
+          python3 tools/ci/sign_apk.py "$unsigned" "$RUNNER_TEMP/MobileMoEChat.apk"
+
+      - name: Check the signed APK and encrypt for private delivery
+        env:
+          KEY_KIND: ${{ steps.signer.outputs.key_kind }}
+          CERT_SHA256: ${{ steps.signer.outputs.cert_sha256 }}
+        shell: bash
+        run: |
+          apk="$RUNNER_TEMP/MobileMoEChat.apk"
+          trap 'rm -f "$apk"' EXIT
+          test "$KEY_KIND" = release
+          [[ "$CERT_SHA256" =~ ^[a-fA-F0-9]{64}$ ]]
+          test "${CERT_SHA256,,}" = c70d71c292cc9adb8eb59d315adcf969a0e5922e6cd7acf561916f0cacc44f7d
+          python3 tools/check_candidate_apk.py "$apk"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/apksigner" verify --print-certs "$apk"
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          cat > "$RUNNER_TEMP/receiver.crt" <<'RECEIVER_CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIEPzCCAqegAwIBAgIUHi2z/aeq/7HSx8I8Q7kmoPWHLBMwDQYJKoZIhvcNAQEL
+          BQAwLzEtMCsGA1UEAwwkTW9iaWxlTW9FIHByaXZhdGUgY2FuZGlkYXRlIHRyYW5z
+          ZmVyMB4XDTI2MTIwNzEyNDI1OVoXDTI2MTIwODEyNDI1OVowLzEtMCsGA1UEAwwk
+          TW9iaWxlTW9FIHByaXZhdGUgY2FuZGlkYXRlIHRyYW5zZmVyMIIBojANBgkqhkiG
+          9w0BAQEFAAOCAY8AMIIBigKCAYEAxi+QKMdRpCjICz6oBlWrYscPsXgFoE63BI18
+          nhGRb/aM6VtW/8mw+ZKa6djKbpt8ksRItTrDc3L5DSxSF3WPBRTIkRn6YvlLZs1v
+          UP71yQPsdmSxcziMuupFBX2bA5YQpDZ4b7639A5fSt3g30iHJW1mO4Ut9yMCR7HI
+          pgJjIfIf8kgarabpmlfv/2S/S/H14zfmrBSVLcXwU6C9+5zUagws72iiLK1mSGQ5
+          YFQtLH5SCedW9rLOZxzlH0vhfmZZtW1qqAUwuVVmrFGHZ/J3pluRlrMA6mePokJV
+          cHWpwIXfJ6GGy5pspUwHjnYo2V92IbdRACE15THaDuGr29snHecwqXBv5AkBXwWM
+          mFaUf4OebEhDPIs2iaXt+9WkFccJEVU3cFkAag6+LlI+qjpEpozDXaXehrkV8at1
+          N323Spg0dcX2qEH1y0r6sq8uAkVPAkGpHLuGRMgUrnVrrRUT38lw6edoGHgUAdAT
+          J76FaLhYzqVpkdEZHaEsPozad3CjAgMBAAGjUzBRMB0GA1UdDgQWBBSSM3aaXCaF
+          ge2ttkTSk7+/6vul9DAfBgNVHSMEGDAWgBSSM3aaXCaFge2ttkTSk7+/6vul9DAP
+          BgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBgQAJd090sOJla0Oo+VfQ
+          hUGEA5GIIGBcpjJ8wrmamJt2MVl6o7OE/Iy7a9mcHHXxPTngCIGo3jTxSg8wkTn7
+          oSXWLSsouBqZYdcFCyYhJRdklXlrFJaMoQ65aB5RwOdp0nJV3XQ2QIm6M9UC3KzB
+          P8ijYTKuqFLywWgFSgTfuyS70Yaf2AVgskQl0cmr4SZVgT8YwzksPq/PxXBzVO8H
+          E4wM3q4Elgs2P6LOTyEJdIJ5GbdyZuRsb8tIGTq3WuFOmepi643sNPOBNlvOY0yL
+          9aDYHztimKo+onv5nsLXOScq43sIw7TpSMxaSOP5VxhfkNesBCw48z/2w/Q/tyvc
+          fariRtOaCAMk8ltUDlvlu6cAkGCT+rQh7m/GvCOmsjbRH4xKwqse1K1IW928c6Ab
+          2QVC6hrtSEp33QWOmhvjJTEaaU/uzUYQ2WX5pKS5eON1t+uSlbvEXykLMnctr3hg
+          DyM4/AwTB5ff991GVlshoapBa6wjRheHGcGXw3xxTjKhY9c=
+          -----END CERTIFICATE-----
+          RECEIVER_CERT
+          openssl cms -encrypt -binary -aes-256-gcm -outform DER -in "$apk" \
+            -out "$RUNNER_TEMP/MobileMoEChat.apk.cms" "$RUNNER_TEMP/receiver.crt"
+
+      - name: Deliver encrypted candidate
+        uses: actions/upload-artifact@v7
+        with:
+          name: MobileMoEChat-encrypted-candidate
+          path: ${{ runner.temp }}/MobileMoEChat.apk.cms
+          retention-days: 1
+          if-no-files-found: error
