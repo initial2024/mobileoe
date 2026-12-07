@@ -115,6 +115,11 @@ fun SettingsScreen(onBack: () -> Unit) {
                 app.settings.update { it.copy(maxNewTokens = n) }
             }
 
+            if (ContextHelper.replyReserve(s) < s.maxNewTokens) {
+                Text("当前上下文预算下，每轮最多生成 ${ContextHelper.replyReserve(s)} Tokens。",
+                    style = MaterialTheme.typography.labelSmall)
+            }
+
             Text("CPU 线程数（模型卡示例用 4）", style = MaterialTheme.typography.bodyMedium)
             ChoiceChips(
                 options = listOf(-1 to "自动", 2 to "2", 3 to "3", 4 to "4", 6 to "6", 8 to "8"),
@@ -127,7 +132,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                 selected = s.contextTokens
             ) { v -> app.settings.update { it.copy(contextTokens = v) } }
             Text(
-                "每轮都会重新处理整段历史（runner 没有会话缓存），历史越长，首字越慢；超出预算时会自动丢掉最早的消息。",
+                "提示词、附件和回复共享窗口。历史越长，首字越慢。长附件可在预览中只附加一段。",
                 style = MaterialTheme.typography.labelSmall,
                 color = cs.onSurfaceVariant
             )

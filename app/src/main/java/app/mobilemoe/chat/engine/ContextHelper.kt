@@ -35,8 +35,17 @@ object ContextHelper {
 
     const val EXTRA_SYSTEM = "Answer the latest request. Use earlier messages only when relevant. Ask briefly when unclear."
 
-    /** Prompt budget: the window minus the room kept for the reply. */
-    fun promptBudget(s: AppSettings): Int = maxOf(256, s.contextTokens - s.maxNewTokens - 48)
+    const val MOBILEMOE_CONTEXT_LIMIT = 8192
+    private const val TEMPLATE_MARGIN = 48
+    private const val MIN_PROMPT_TOKENS = 512
+
+    fun contextWindow(s: AppSettings): Int = s.contextTokens.coerceIn(2048, MOBILEMOE_CONTEXT_LIMIT)
+
+    fun replyReserve(s: AppSettings): Int =
+        s.maxNewTokens.coerceIn(64, minOf(4096, contextWindow(s) - TEMPLATE_MARGIN - MIN_PROMPT_TOKENS))
+
+    /** Prompt budget: the window minus the room kept for the reply and template safety margin. */
+    fun promptBudget(s: AppSettings): Int = contextWindow(s) - replyReserve(s) - TEMPLATE_MARGIN
 
     fun attachBudget(s: AppSettings): Int = maxOf(400, promptBudget(s) / 2)
 
@@ -70,7 +79,7 @@ object ContextHelper {
         val budget = attachBudget(s)
         val pendingBlock = if (pending.isEmpty()) "" else {
             val items = ArrayList<AttachmentPrompt.Item>()
-            for (a in pending) items.add(AttachmentPrompt.Item(a.name, a.kind, a.text, a.totalChars))
+            for (a in pending) items.add(AttachmentPrompt.Item(a.name, a.kind, a.text, a.totalChars, a.extractionShortened))
             AttachmentPrompt.build(items, budget, TokenEstimator.counter)
         }
         val evidence = if (pending.isNotEmpty() || sendable.any { it.role == Role.USER && it.attachments.isNotEmpty() }) {
@@ -79,7 +88,7 @@ object ContextHelper {
         return ContextUsage.compute(
             format(s.template()), systemPrompt(s), PromptBuilder.composeSystem(EXTRA_SYSTEM, evidence),
             if (startsTopic) "" else conv?.summary.orEmpty(),
-            turns(sendable, budget), pendingBlock, pendingText, s.contextTokens, s.maxNewTokens, TokenEstimator.counter
+            turns(sendable, budget), pendingBlock, pendingText, contextWindow(s), replyReserve(s), TokenEstimator.counter
         )
     }
 }

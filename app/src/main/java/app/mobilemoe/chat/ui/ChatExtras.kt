@@ -25,11 +25,13 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -40,6 +42,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.mobilemoe.chat.attach.AttachState
+import app.mobilemoe.chat.attach.AttachmentSections
 import app.mobilemoe.chat.attach.PendingAttachment
 import app.mobilemoe.chat.data.AttachmentRef
 import app.mobilemoe.chat.data.ChatMessage
@@ -49,6 +52,7 @@ import app.mobilemoe.chat.tokens.ContextUsage
 import app.mobilemoe.chat.tokens.TokenCalibrator
 import app.mobilemoe.chat.tools.Calculator
 import app.mobilemoe.chat.tools.ToolRegistry
+import kotlin.math.roundToInt
 
 @Composable
 internal fun ContextMeter(usage: ContextUsage, warnPercent: Int, busy: Boolean, onClick: () -> Unit) {
@@ -139,7 +143,7 @@ internal fun AttachButton(enabled: Boolean, onCalculator: () -> Unit) {
             Icon(Icons.Filled.Add, contentDescription = "附件与本机计算")
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            DropdownMenuItem(text = { Text("文件") }, onClick = {
+            DropdownMenuItem(text = { Text("添加文件 · 文档、PDF、字幕") }, onClick = {
                 expanded = false
                 launcher.launch(arrayOf("*/*"))
             })
@@ -216,6 +220,7 @@ internal fun QuickCalculatorDialog(onDismiss: () -> Unit, onInsert: (String) -> 
 internal fun AttachmentBar(
     items: List<PendingAttachment>,
     onRemove: (Long) -> Unit,
+    onSection: (Long, Int?) -> Unit,
     onFill: ((String) -> Unit)? = null
 ) {
     if (items.isEmpty()) return
@@ -226,7 +231,8 @@ internal fun AttachmentBar(
                 val cs = MaterialTheme.colorScheme
                 val label = when (item.state) {
                     AttachState.LOADING -> item.message.ifBlank { "正在提取" }
-                    AttachState.READY -> item.message.ifBlank { "${item.totalChars} 字" }
+                    AttachState.READY -> item.sectionNumber?.let { "仅第 $it 段" }
+                        ?: item.message.ifBlank { "${item.totalChars} 字" }
                     AttachState.FAILED -> "读取失败"
                 }
                 Surface(
@@ -266,7 +272,9 @@ internal fun AttachmentBar(
             maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
     }
     preview?.let { item ->
-        AttachmentTextPreview(item.name, item.text) { preview = null }
+        AttachmentTextPreview(item.name, item.text, item.sectionNumber,
+            onSelect = { section -> onSection(item.id, section); preview = null },
+            onDismiss = { preview = null })
     }
 }
 
@@ -287,32 +295,58 @@ internal fun AttachmentChips(list: List<AttachmentRef>) {
         }
     }
     preview?.let { item ->
-        AttachmentTextPreview(item.name, item.text) { preview = null }
+        AttachmentTextPreview(item.name, item.text, onDismiss = { preview = null })
     }
 }
 
 @Composable
-private fun AttachmentTextPreview(name: String, extractedText: String, onDismiss: () -> Unit) {
-    val previewLimit = 12000
-    val preview = remember(extractedText) {
-        if (extractedText.length <= previewLimit) extractedText
-        else extractedText.take(previewLimit).trimEnd { it.isHighSurrogate() }
-    }
+private fun AttachmentTextPreview(
+    name: String,
+    extractedText: String,
+    selected: Int? = null,
+    onSelect: ((Int?) -> Unit)? = null,
+    onDismiss: () -> Unit
+) {
+    val parts = remember(extractedText) { AttachmentSections.split(extractedText) }
+    var index by remember(extractedText, selected) { mutableStateOf((selected ?: 1) - 1) }
+    val scroll = key(index) { rememberScrollState() }
+    val many = parts.size > 1
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("附件提取文本") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(name, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (preview.length < extractedText.length) {
-                    Text("预览前 ${preview.length} 字", style = MaterialTheme.typography.labelSmall)
+                if (many) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { index-- }, enabled = index > 0) { Text("上一段") }
+                        Text("${index + 1} / ${parts.size}", Modifier.weight(1f))
+                        TextButton(onClick = { index++ }, enabled = index < parts.lastIndex) { Text("下一段") }
+                    }
+                    if (parts.size > 10) {
+                        Slider(value = index.toFloat(), onValueChange = { index = it.roundToInt() },
+                            valueRange = 0f..parts.lastIndex.toFloat(),
+                            modifier = Modifier.height(28.dp))
+                    }
+                    if (onSelect != null) Text("整份提取文本可能按上下文预算截取，可只附加当前段。",
+                        style = MaterialTheme.typography.labelSmall)
                 }
                 SelectionContainer {
-                    Text(preview, Modifier.heightIn(max = 340.dp).verticalScroll(rememberScrollState()))
+                    Text(parts[index], Modifier.heightIn(max = 340.dp).verticalScroll(scroll))
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } }
+        confirmButton = {
+            if (onSelect != null && many) TextButton(onClick = { onSelect(index + 1) }) { Text("只附加本段") }
+            else TextButton(onClick = onDismiss) { Text("关闭") }
+        },
+        dismissButton = {
+            if (onSelect != null && many) {
+                TextButton(onClick = { if (selected != null) onSelect(null) else onDismiss() }) {
+                    Text(if (selected != null) "恢复整份" else "关闭")
+                }
+            }
+        }
     )
 }
 

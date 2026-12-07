@@ -17,7 +17,7 @@ internal object TopicContext {
     }
 
     fun startsTopic(mode: TopicMode, text: String, hasAttachments: Boolean): Boolean = when (mode) {
-        TopicMode.AUTO -> !hasAttachments && isolatedWord(text)
+        TopicMode.AUTO -> !hasAttachments && isolatedWord(text) && ReplyRevision.direction(text) == null
         TopicMode.NEW_TOPIC -> true
         TopicMode.CONTINUE -> false
     }

@@ -49,7 +49,8 @@ data class AttachmentRef(
     /** text, code, table, document, slides, subtitles or web */
     val kind: String,
     val totalChars: Int,
-    val text: String
+    val text: String,
+    val extractionShortened: Boolean = false
 ) {
     fun toJson(): JSONObject {
         val o = JSONObject()
@@ -57,6 +58,7 @@ data class AttachmentRef(
         o.put("kind", kind)
         o.put("totalChars", totalChars)
         o.put("text", text)
+        if (extractionShortened) o.put("extractionShortened", true)
         return o
     }
 
@@ -65,7 +67,8 @@ data class AttachmentRef(
             name = o.optString("name", "file"),
             kind = o.optString("kind", "text"),
             totalChars = o.optInt("totalChars", 0),
-            text = o.optString("text", "")
+            text = o.optString("text", ""),
+            extractionShortened = o.optBoolean("extractionShortened", false)
         )
     }
 }
@@ -171,12 +174,14 @@ data class Conversation(
     val messages: List<ChatMessage> = emptyList(),
     /** Summary standing in for the folded (compressed) messages. */
     val summary: String = "",
-    val compressionLog: List<String> = emptyList()
+    val compressionLog: List<String> = emptyList(),
+    val titlePending: Boolean = false
 ) {
     fun toJson(): JSONObject {
         val o = JSONObject()
         o.put("id", id)
         o.put("title", title)
+        if (titlePending) o.put("titlePending", true)
         o.put("createdAt", createdAt)
         o.put("updatedAt", updatedAt)
         val arr = JSONArray()
@@ -190,6 +195,9 @@ data class Conversation(
         }
         return o
     }
+
+    internal fun finishAutomaticTitle(generated: String?): Conversation =
+        if (titlePending) copy(title = generated ?: title, titlePending = false) else this
 
     /** Real prompt tokens reported by the runner, summed over all replies. */
     fun promptTokensTotal(): Long {
@@ -270,7 +278,8 @@ data class Conversation(
                 updatedAt = o.optLong("updatedAt", created),
                 messages = list,
                 summary = o.optString("summary", ""),
-                compressionLog = clog
+                compressionLog = clog,
+                titlePending = o.optBoolean("titlePending", false)
             )
         }
     }

@@ -86,6 +86,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mobilemoe.chat.Phase
 import app.mobilemoe.chat.attach.AttachState
 import app.mobilemoe.chat.engine.ContextHelper
+import app.mobilemoe.chat.engine.AppInfo
 import app.mobilemoe.chat.engine.DeviceClock
 import app.mobilemoe.chat.engine.SshInspection
 import app.mobilemoe.chat.engine.TopicContext
@@ -220,6 +221,7 @@ fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit) {
                             Text(
                                 text = when {
                                     phase == Phase.RUNNING_CODE && currentId == generatingId -> "$modelLabel · 执行中"
+                                    phase == Phase.TITLING && currentId == generatingId -> "$modelLabel · 标题生成中"
                                     generating -> "$modelLabel · 生成中"
                                     else -> modelLabel
                                 },
@@ -327,7 +329,7 @@ fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit) {
                             messages = messages,
                             summary = current?.summary.orEmpty(),
                             foldedCount = current?.foldedCount() ?: 0,
-                            generating = generating && !compressing && currentId == generatingId,
+                            generating = generating && !compressing && phase != Phase.TITLING && currentId == generatingId,
                             busy = generating,
                             phase = phase,
                             showStats = settings.showStats,
@@ -413,6 +415,7 @@ fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit) {
                 AttachmentBar(
                     pending,
                     app.attachments::remove,
+                    app.attachments::selectSection,
                     onFill = if (!generating && input.isBlank()) ({ prompt -> input = prompt }) else null
                 )
                 if (requestedRun && !generating) {
@@ -783,7 +786,7 @@ private fun MessageItem(
                     )
                 ) {
                     TextButton(onClick = onRegenerate) {
-                        Text(if (m.kind == DeviceClock.MESSAGE_KIND) "刷新" else "重新生成",
+                        Text(if (m.kind == DeviceClock.MESSAGE_KIND || m.kind == AppInfo.MESSAGE_KIND) "刷新" else "重新生成",
                             style = MaterialTheme.typography.labelMedium)
                     }
                 }

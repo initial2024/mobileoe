@@ -118,7 +118,9 @@ class PdfOcrPlugin(
                 }
                 val text = content.toString().trim()
                 if (text.isEmpty()) return OcrPlugin.emptyText()
-                return AttachmentExtractor.Result.ok("document", text, text.length, total > processed, "")
+                val limited = total > processed
+                val note = if (limited) "PDF 已识别前 $processed 页，共 $total 页" else ""
+                return AttachmentExtractor.Result.ok("document", text, text.length, limited, note)
             }
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()

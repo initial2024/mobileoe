@@ -35,7 +35,8 @@ data class AppSettings(
     val keepLastMessages: Int = 4,
     val showContextBar: Boolean = true,
     val preferChineseReplies: Boolean = true,
-    val stopOnRepetition: Boolean = true
+    val stopOnRepetition: Boolean = true,
+    val autoTitle: Boolean = true
 ) {
     fun template(): TemplateSpec =
         if (templateId == TemplatePresets.CUSTOM_ID) {
@@ -89,7 +90,8 @@ class SettingsStore(context: Context) {
             keepLastMessages = prefs.getInt("keepLastMessages", d.keepLastMessages),
             showContextBar = prefs.getBoolean("showContextBar", d.showContextBar),
             preferChineseReplies = prefs.getBoolean("preferChineseReplies", d.preferChineseReplies),
-            stopOnRepetition = prefs.getBoolean("stopOnRepetition", d.stopOnRepetition)
+            stopOnRepetition = prefs.getBoolean("stopOnRepetition", d.stopOnRepetition),
+            autoTitle = prefs.getBoolean("autoTitle", d.autoTitle)
         )
     }
 
@@ -115,6 +117,7 @@ class SettingsStore(context: Context) {
             .putBoolean("showContextBar", s.showContextBar)
             .putBoolean("preferChineseReplies", s.preferChineseReplies)
             .putBoolean("stopOnRepetition", s.stopOnRepetition)
+            .putBoolean("autoTitle", s.autoTitle)
             .apply()
     }
 }

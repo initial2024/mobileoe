@@ -12,6 +12,8 @@ import app.mobilemoe.chat.data.ModelInfo
 import app.mobilemoe.chat.data.Role
 import app.mobilemoe.chat.engine.GenerateRequest
 import app.mobilemoe.chat.engine.GenerateResult
+import app.mobilemoe.chat.engine.AppInfo
+import app.mobilemoe.chat.engine.ConversationTitle
 import app.mobilemoe.chat.engine.DeviceClock
 import app.mobilemoe.chat.engine.LocalToolRequest
 import app.mobilemoe.chat.engine.ModelToolText
@@ -32,6 +34,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,7 +51,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-enum class Phase { IDLE, LOADING, STREAMING, RUNNING_CODE }
+enum class Phase { IDLE, LOADING, STREAMING, RUNNING_CODE, TITLING }
 
 /**
  * All chat logic: which conversation is open, building prompts, running the engine, and writing the
@@ -105,7 +109,7 @@ class ChatController(private val moe: MoEApp) {
     fun rename(id: String, title: String) {
         val t = title.trim()
         if (t.isEmpty()) return
-        moe.chats.update(id) { it.copy(title = t) }
+        moe.chats.update(id) { it.copy(title = t, titlePending = false) }
         scope.launch { moe.chats.persist(id) }
     }
 
@@ -143,11 +147,12 @@ class ChatController(private val moe: MoEApp) {
         }
         val pending = moe.attachments.readyRefs()
         if (t.isEmpty() && pending.isEmpty()) return false
+        val appInfo = if (pending.isEmpty()) appInfoReply(t) else null
         val localTime = if (pending.isEmpty()) DeviceClock.reply(t) else null
         val localSsh = if (pending.isEmpty() && localTime == null) SshInspection.reply(t) else null
         val utility = if (pending.isEmpty() && moe.settings.value.toolsEnabled) LocalToolRequest.reply(t) else null
         val source = if (pending.isEmpty() && allowLocalExecution) LocalPythonRequest.suppliedCode(t) else null
-        val ready = if (localTime == null && localSsh == null && utility == null && source == null) ready() ?: return false else null
+        val ready = if (appInfo == null && localTime == null && localSsh == null && utility == null && source == null) ready() ?: return false else null
         val atts: List<AttachmentRef> = moe.attachments.takeReady()
 
         val now = System.currentTimeMillis()
@@ -155,6 +160,8 @@ class ChatController(private val moe: MoEApp) {
         val startTopic = existing != null && TopicContext.startsTopic(topicMode, t, atts.isNotEmpty())
         val user = ChatMessage(role = Role.USER, content = t, createdAt = now, attachments = atts, startsTopic = startTopic)
         val reply = when {
+            appInfo != null -> ChatMessage(role = Role.ASSISTANT, content = appInfo, createdAt = now,
+                kind = AppInfo.MESSAGE_KIND, note = "本机应用信息")
             localTime != null -> ChatMessage(role = Role.ASSISTANT, content = localTime, createdAt = now,
                 kind = DeviceClock.MESSAGE_KIND, note = "手机系统时钟 · 查询时刻")
             localSsh != null -> ChatMessage(role = Role.ASSISTANT, content = localSsh, createdAt = now,
@@ -171,7 +178,8 @@ class ChatController(private val moe: MoEApp) {
                 title = autoTitle(if (t.isNotEmpty()) t else (atts.firstOrNull()?.name ?: "附件")),
                 createdAt = now,
                 updatedAt = now,
-                messages = listOf(user, reply)
+                messages = listOf(user, reply),
+                titlePending = true
             )
             moe.chats.add(c)
             convId = c.id
@@ -202,8 +210,10 @@ class ChatController(private val moe: MoEApp) {
         if (lastUser < 0) return
         val msgs = conv.messages.take(lastUser + 1)
         val lastReply = conv.messages.lastOrNull()
-        if (lastReply?.kind == DeviceClock.MESSAGE_KIND) {
-            val updated = DeviceClock.reply(msgs.last().content) ?: return
+        if (lastReply?.kind == DeviceClock.MESSAGE_KIND || lastReply?.kind == AppInfo.MESSAGE_KIND) {
+            val request = msgs.last().content
+            val updated = (if (lastReply.kind == AppInfo.MESSAGE_KIND) appInfoReply(request) else DeviceClock.reply(request))
+                ?: return
             moe.chats.update(id) { c ->
                 c.copy(messages = msgs + lastReply.copy(content = updated, createdAt = System.currentTimeMillis()),
                     updatedAt = System.currentTimeMillis())
@@ -223,6 +233,13 @@ class ChatController(private val moe: MoEApp) {
         }
         startGeneration(id, ready, replacedAnswer = lastReply?.takeIf { it.role == Role.ASSISTANT }?.content,
             codeDraft = codeRequest)
+    }
+
+    private fun appInfoReply(text: String): String? {
+        val query = AppInfo.query(text) ?: return null
+        val settings = moe.settings.value
+        val model = moe.models.find(settings.activeModel)
+        return AppInfo.reply(query, model?.name, settings.toolsEnabled, requestedCodeRunner.pythonInstalled())
     }
 
     fun stop() {
@@ -280,7 +297,12 @@ class ChatController(private val moe: MoEApp) {
                 when {
                     stopRequested -> moe.chats.update(convId) { replaceLastAssistant(it, "", null, "已停止", null) }
                     suppliedCode != null -> runRequestedCode(convId, suppliedCode)
-                    ready != null -> runGeneration(convId, ready, localRequest, replacedAnswer, codeDraft)
+                    ready != null -> {
+                        runGeneration(convId, ready, localRequest, replacedAnswer, codeDraft)
+                        if (!stopRequested && localRequest == null && codeDraft == null) {
+                            maybeGenerateTitle(convId, ready)
+                        }
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -296,6 +318,59 @@ class ChatController(private val moe: MoEApp) {
                 withContext(NonCancellable) { moe.chats.persist(convId) }
             }
         }
+    }
+
+    private suspend fun maybeGenerateTitle(convId: String, ready: Ready) {
+        val settings = moe.settings.value
+        if (!settings.autoTitle) return
+        val conversation = moe.chats.get(convId)?.takeIf { it.titlePending } ?: return
+        val latest = conversation.messages.lastOrNull()
+            ?.takeIf { it.role == Role.ASSISTANT && it.kind.isEmpty() && it.error == null && it.content.isNotBlank() }
+            ?: return
+        val question = conversation.messages.lastOrNull { it.role == Role.USER && it.kind.isEmpty() } ?: return
+        if (moe.models.find(settings.activeModel)?.id != ready.model.id) return
+
+        // Save the completed reply before starting a separate, bounded local inference.
+        moe.chats.persist(convId)
+        if (stopRequested || moe.chats.get(convId)?.titlePending != true) return
+        _phase.value = Phase.TITLING
+        val format = settings.template()
+        val request = GenerateRequest(
+            modelFile = ready.model.pte,
+            dataFiles = ready.model.dataFiles,
+            tokenizerPath = ready.tokenizer,
+            prompt = ConversationTitle.prompt(format, question.content, latest.content),
+            temperature = 0.3f,
+            maxNewTokens = ConversationTitle.MAX_NEW_TOKENS,
+            cpuThreads = settings.cpuThreads,
+            numBos = settings.numBos,
+            extraArgs = emptyList(),
+            stopSequences = format.stops,
+            privateRun = true,
+            stopOnRepetition = true
+        )
+        val generated = try {
+            coroutineScope {
+                val output = StringBuilder()
+                moe.engine.prepare()
+                val deadline = launch {
+                    delay(12_000)
+                    moe.engine.cancel()
+                }
+                try {
+                    val result = moe.engine.generate(request) { output.append(it) }
+                    if (stopRequested || result.cancelled || result.error != null) null
+                    else ConversationTitle.parse(output.toString())
+                } finally {
+                    deadline.cancel()
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        moe.chats.update(convId) { it.finishAutomaticTitle(generated) }
     }
 
     /** One-click compression from the context dialog: [smart] asks the model for the summary, otherwise a local digest is made. */
@@ -349,7 +424,7 @@ class ChatController(private val moe: MoEApp) {
         val turns = ContextHelper.turns(sendable, ContextHelper.attachBudget(s))
         val plan = ContextCompressor.plan(
             fmt, ContextHelper.systemPrompt(s), ContextHelper.EXTRA_SYSTEM, conv.summary, turns,
-            s.contextTokens, s.maxNewTokens, s.keepLastMessages, TokenEstimator.counter
+            ContextHelper.contextWindow(s), ContextHelper.replyReserve(s), s.keepLastMessages, TokenEstimator.counter
         )
         if (!plan.worthIt()) {
             if (!quiet) _error.value = "对话还太短，没有可以压缩的内容。"
@@ -363,7 +438,7 @@ class ChatController(private val moe: MoEApp) {
         var usedModel = false
         if (smart && ready != null) {
             val prompt = ContextCompressor.summaryPrompt(
-                fmt, conv.summary, foldedTurns, s.contextTokens, plan.summaryMaxTokens, TokenEstimator.counter
+                fmt, conv.summary, foldedTurns, ContextHelper.contextWindow(s), plan.summaryMaxTokens, TokenEstimator.counter
             )
             val req = GenerateRequest(
                 modelFile = ready.model.pte,
@@ -431,24 +506,20 @@ class ChatController(private val moe: MoEApp) {
         }
 
         val history = TopicContext.active(moe.chats.get(convId)?.messages.orEmpty().dropLast(1))
-        val current = history.lastOrNull()
-        val prior = replacedAnswer?.takeIf { it.isNotBlank() } ?: history.lastOrNull {
-            it.role == Role.ASSISTANT && it.kind.isEmpty() && PromptBuilder.sendable(it)
-        }?.content
-        val direction = if (current?.role != Role.USER) null
-            else ReplyRevision.direction(current.content) ?: ReplyRevision.REGENERATE.takeIf { replacedAnswer != null }
-        val raw = generateOnce(convId, ready, s, direction = direction) ?: return
+            .filter(PromptBuilder::sendable)
+        val revision = ReplyRevision.plan(history, replacedAnswer)
+        val raw = generateOnce(convId, ready, s, revision = revision) ?: return
         val emittedCall = ModelToolText.start(raw) != null
-        val repeated = direction != null && prior != null && ReplyRevision.sameAnswer(prior, raw)
+        val repeated = revision?.repeats(raw) == true
         if ((!emittedCall && !repeated) || stopRequested) return
 
         val progress = if (emittedCall) "正在重新生成正文。" else "检测到相同回复，正在换角度重答。"
         moe.chats.update(convId) { replaceLastAssistant(it, "", null, progress, null) }
         _phase.value = Phase.LOADING
-        val retry = generateOnce(convId, ready, s, direction = direction, retry = true) ?: return
+        val retry = generateOnce(convId, ready, s, revision = revision, retry = true) ?: return
         if (ModelToolText.start(retry) != null) {
             addReplyNote(convId, "模型未能完成正文，已停止本次生成。")
-        } else if (direction != null && prior != null && ReplyRevision.sameAnswer(prior, retry)) {
+        } else if (revision?.repeats(retry) == true) {
             val note = "模型仍给出了相同答复，未能补充新内容。"
             moe.chats.update(convId) { replaceLastAssistant(it, replacedAnswer.orEmpty(), null, note, null) }
         }
@@ -495,7 +566,7 @@ class ChatController(private val moe: MoEApp) {
         ready: Ready,
         s: AppSettings,
         localRequest: LocalPythonRequest? = null,
-        direction: String? = null,
+        revision: ReplyRevision.Plan? = null,
         retry: Boolean = false
     ): String? {
         val conv = moe.chats.get(convId) ?: return null
@@ -504,7 +575,7 @@ class ChatController(private val moe: MoEApp) {
         val history = when {
             localRequest != null && retry -> listOf(latest.copy(content = localRequest.prompt))
             localRequest != null -> previous.dropLast(1) + latest.copy(content = localRequest.prompt)
-            direction != null -> ReplyRevision.prompt(previous, direction, retry)
+            revision != null -> revision.prompt(retry)
             retry -> listOf(latest)
             else -> previous
         }
@@ -520,7 +591,14 @@ class ChatController(private val moe: MoEApp) {
             PromptBuilder.composeSystem(ContextHelper.EXTRA_SYSTEM, listOf(wordHint, facts, plain).joinToString(" ").trim())
         } else LocalPythonRequest.SYSTEM
         val built = PromptBuilder.build(spec, ContextHelper.systemPrompt(s), history, budget,
-            if (retry || direction != null) "" else conv.summary, instructions)
+            if (retry || revision != null) "" else conv.summary, instructions)
+
+        if (built.estimatedTokens > budget) {
+            moe.chats.update(convId) {
+                replaceLastAssistant(it, "", null, null, "输入超出上下文预算。可选取附件中的一段、缩短提示词，或调低最大生成长度。")
+            }
+            return null
+        }
 
         val req = GenerateRequest(
             modelFile = ready.model.pte,
@@ -528,7 +606,7 @@ class ChatController(private val moe: MoEApp) {
             tokenizerPath = ready.tokenizer,
             prompt = built.text,
             temperature = s.temperature.coerceIn(0f, 1f),
-            maxNewTokens = s.maxNewTokens,
+            maxNewTokens = ContextHelper.replyReserve(s),
             cpuThreads = s.cpuThreads,
             numBos = s.numBos,
             extraArgs = s.extraArgs.trim().split(Regex("\\s+")).filter { it.isNotEmpty() },
@@ -545,7 +623,8 @@ class ChatController(private val moe: MoEApp) {
                 acc.append(delta)
                 if (_phase.value != Phase.STREAMING) _phase.value = Phase.STREAMING
                 val now = SystemClock.uptimeMillis()
-                if (now - lastPush >= 40L) {
+                // Review follow-up drafts as a whole so stale answers never flash as a new reply.
+                if (revision?.reviewsAnswer != true && now - lastPush >= 40L) {
                     lastPush = now
                     setAssistantText(convId, ModelToolText.visible(acc.toString(), streaming = true))
                 }
@@ -554,7 +633,9 @@ class ChatController(private val moe: MoEApp) {
 
         val retained = result.repetitionCutoff?.coerceAtMost(acc.length) ?: acc.length
         val raw = acc.substring(0, retained).trim()
-        val text = ModelToolText.visible(raw).trim()
+        val visible = ModelToolText.visible(raw).trim()
+        val repeated = revision?.repeats(visible) == true
+        val text = if (repeated) "" else visible
         var note: String? = null
         if (result.cancelled || stopRequested) {
             note = "已停止"
@@ -571,6 +652,10 @@ class ChatController(private val moe: MoEApp) {
             val extra = "输入太长，已截去开头部分"
             note = if (note == null) extra else "$note · $extra"
         }
+        if (built.attachmentsShortened) {
+            val extra = "本轮使用了部分附件文字。可选取已提取的段落，或把长文件分开添加。"
+            note = if (note == null) extra else "$note · $extra"
+        }
         val finalNote = note
         val finalError = result.error
         val stats = result.stats
@@ -580,7 +665,7 @@ class ChatController(private val moe: MoEApp) {
             moe.calibrator.observe(built.text, stats.promptTokens, s.numBos)
             moe.saveCalibrator()
         }
-        if (result.cancelled || stopRequested || result.error != null || (result.repetitionCutoff != null && ModelToolText.start(raw) == null) || raw.isEmpty()) return null
+        if (result.cancelled || stopRequested || result.error != null || (result.repetitionCutoff != null && !repeated && ModelToolText.start(raw) == null) || raw.isEmpty()) return null
         return raw
     }
 

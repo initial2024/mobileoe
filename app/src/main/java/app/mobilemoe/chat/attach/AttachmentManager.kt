@@ -31,9 +31,15 @@ data class PendingAttachment(
     val text: String = "",
     val totalChars: Int = 0,
     /** Why it failed (user-facing), when [state] is FAILED. */
-    val message: String = ""
+    val message: String = "",
+    val sectionNumber: Int? = null,
+    val sectionText: String? = null,
+    val extractionShortened: Boolean = false
 ) {
-    fun toRef(): AttachmentRef = AttachmentRef(name, kind, totalChars, text)
+    fun toRef(): AttachmentRef {
+        val part = sectionText ?: return AttachmentRef(name, kind, totalChars, text, extractionShortened)
+        return AttachmentRef("$name（第 $sectionNumber 段）", kind, part.length, part)
+    }
 }
 
 /** Reads picked files in the background and keeps the list of attachments for the message being written. */
@@ -73,6 +79,15 @@ class AttachmentManager(private val context: Context) {
             }
         }
         if (uris.distinct().size > remaining) context.moe.controller.reportAttachmentLimit(MAX_ATTACHMENTS)
+    }
+
+    fun selectSection(id: Long, sectionNumber: Int?) {
+        updateItem(id) { item ->
+            if (item.state != AttachState.READY) return@updateItem item
+            if (sectionNumber == null) return@updateItem item.copy(sectionNumber = null, sectionText = null)
+            val part = AttachmentSections.split(item.text).getOrNull(sectionNumber - 1) ?: return@updateItem item
+            item.copy(sectionNumber = sectionNumber, sectionText = part)
+        }
     }
 
     fun remove(id: Long) {
@@ -134,8 +149,13 @@ class AttachmentManager(private val context: Context) {
                 val extractor = buildExtractor { progress -> updateItem(id) { it.copy(message = progress) } }
                 val r = extractor.extract(withExtension(name, mime), mime, stream, size, MAX_CHARS)
                 if (r.ok()) {
-                    val hint = if (r.truncated) "已提取 ${r.text.length} 字（有截取）" else ""
-                    PendingAttachment(id, name, AttachState.READY, r.kind, r.text, r.totalChars, hint)
+                    val hint = when {
+                        !r.truncated -> ""
+                        r.note.startsWith("PDF") -> r.note
+                        else -> "已提取 ${r.text.length} 字（有截取）"
+                    }
+                    PendingAttachment(id, name, AttachState.READY, r.kind, r.text, r.totalChars, hint,
+                        extractionShortened = r.truncated)
                 } else {
                     failed(id, name, r.code)
                 }

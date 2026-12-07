@@ -28,18 +28,39 @@ public final class AttachmentPrompt {
         public final String text;
         /** Characters in the original (before the extractor's own cap), for the header line. */
         public final int totalChars;
+        public final boolean extractionShortened;
 
         public Item(String name, String kind, String text, int totalChars) {
+            this(name, kind, text, totalChars, false);
+        }
+
+        public Item(String name, String kind, String text, int totalChars, boolean extractionShortened) {
             this.name = name == null || name.isEmpty() ? "file" : name;
             this.kind = kind == null ? "text" : kind;
             this.text = text == null ? "" : text;
             this.totalChars = Math.max(totalChars, this.text.length());
+            this.extractionShortened = extractionShortened;
+        }
+    }
+
+    public static final class Prepared {
+        public final String text;
+        public final boolean shortened;
+
+        Prepared(String text, boolean shortened) {
+            this.text = text;
+            this.shortened = shortened;
         }
     }
 
     /** @return the attachment block ("" if there are no items) */
     public static String build(List<Item> items, int tokenBudget, TokenCounter counter) {
-        if (items == null || items.isEmpty()) return "";
+        return prepare(items, tokenBudget, counter).text;
+    }
+
+    /** Reports both budget cuts and earlier extraction cuts in the supplied files. */
+    public static Prepared prepare(List<Item> items, int tokenBudget, TokenCounter counter) {
+        if (items == null || items.isEmpty()) return new Prepared("", false);
         TokenCounter tc = counter == null ? SIMPLE : counter;
         final int n = items.size();
         final int[] cost = new int[n];
@@ -63,6 +84,7 @@ public final class AttachmentPrompt {
         }
 
         StringBuilder b = new StringBuilder();
+        boolean shortened = false;
         for (int i = 0; i < n; i++) {
             Item it = items.get(i);
             String body = it.text;
@@ -75,10 +97,13 @@ public final class AttachmentPrompt {
             if (b.length() > 0) b.append("\n\n");
             b.append("[Attachment ").append(i + 1).append(": ").append(it.name).append(" (").append(it.kind).append(", ")
                     .append(it.totalChars).append(" chars");
-            if (cut || it.totalChars > it.text.length()) b.append(", shortened");
+            if (cut || it.extractionShortened || it.totalChars > it.text.length()) {
+                b.append(", shortened");
+                shortened = true;
+            }
             b.append(")]\n").append(body).append("\n[End of attachment ").append(i + 1).append(']');
         }
-        return b.toString();
+        return new Prepared(b.toString(), shortened);
     }
 
     /** Attachment block followed by the user's own text (or a default request if that is empty). */

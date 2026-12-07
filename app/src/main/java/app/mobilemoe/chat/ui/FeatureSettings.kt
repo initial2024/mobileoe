@@ -18,6 +18,9 @@ import kotlin.math.roundToInt
 internal fun FeatureSettingsSection() {
     val settings = LocalContext.current.moe.settings
     val s by settings.flow.collectAsStateWithLifecycle()
+    FeatureSwitch("自动生成新对话标题", s.autoTitle) { value ->
+        settings.update { it.copy(autoTitle = value) }
+    }
     FeatureSwitch("显示上下文用量", s.showContextBar) { value ->
         settings.update { it.copy(showContextBar = value) }
     }
