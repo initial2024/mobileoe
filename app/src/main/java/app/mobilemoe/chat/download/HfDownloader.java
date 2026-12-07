@@ -40,10 +40,16 @@ public final class HfDownloader {
     public static final class Result {
         public final Status status;
         public final String message;
+        public final int httpStatus;
 
         Result(Status status, String message) {
+            this(status, message, 0);
+        }
+
+        Result(Status status, String message, int httpStatus) {
             this.status = status;
             this.message = message;
+            this.httpStatus = httpStatus;
         }
     }
 
@@ -141,7 +147,7 @@ public final class HfDownloader {
             try {
                 c = Http.open(url, client.token(), have, client.userAgent(), client.allowHttp(), 20000, 30000);
                 int code = c.getResponseCode();
-                if (code == 401 || code == 403) return new Result(Status.AUTH, "HTTP " + code + ": login or license needed for " + f.path);
+                if (code == 401 || code == 403) return new Result(Status.AUTH, "HTTP " + code + ": login or license needed for " + f.path, code);
                 if (code == 404) return new Result(Status.NOT_FOUND, "file not found: " + f.path);
                 if (code == 416) {
                     if (have > 0) {

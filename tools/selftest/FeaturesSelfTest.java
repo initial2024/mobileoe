@@ -476,6 +476,8 @@ public class FeaturesSelfTest {
                 ex.close();
             }
         });
+        server.createContext("/token/repo/resolve/main/model.pte", ex -> send(ex, 401, "{}"));
+        server.createContext("/gated/repo/resolve/main/model.pte", ex -> send(ex, 403, "{}"));
         server.createContext("/test/repo/resolve/main/pkg/tokenizer.json", new HttpHandler() {
             @Override public void handle(HttpExchange ex) throws IOException { serveBytes(ex, tok, "normal", 0); }
         });
@@ -615,6 +617,16 @@ public class FeaturesSelfTest {
                 eq("cancel", HfDownloader.Status.CANCELLED, res.status);
                 check("partial file kept after cancel", new File(dir6, "model.pte.part").isFile() && !new File(dir6, "model.pte").exists());
             } finally { cdnMode = "normal"; deleteTree(dir6); }
+
+            File authDir = tmpDir();
+            try {
+                List<HfClient.RepoFile> protectedFiles = Arrays.asList(new HfClient.RepoFile("model.pte", 16, ""));
+                HfDownloader downloader = new HfDownloader(client);
+                HfDownloader.Result noToken = downloader.download("token/repo", "main", protectedFiles, "", authDir, true, null, null);
+                HfDownloader.Result noLicense = downloader.download("gated/repo", "main", protectedFiles, "", authDir, true, null, null);
+                check("download keeps HTTP 401 for authorization UX", noToken.status == HfDownloader.Status.AUTH && noToken.httpStatus == 401);
+                check("download keeps HTTP 403 for authorization UX", noLicense.status == HfDownloader.Status.AUTH && noLicense.httpStatus == 403);
+            } finally { deleteTree(authDir); }
 
             // errors and safety
             File dir7 = tmpDir();

@@ -14,6 +14,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
@@ -38,8 +41,16 @@ sealed interface DownloadState {
 
     data class Done(val message: String) : DownloadState
 
+    data class AuthorizationRequired(val repoId: String, val message: String) : DownloadState
+
     data class Failed(val message: String) : DownloadState
 }
+
+data class DownloadAuthorization(
+    val loading: Boolean = true,
+    val available: Boolean = false,
+    val remembered: Boolean = false
+)
 
 /**
  * One-click model download from Hugging Face (or a mirror): lists the repository, picks the model package,
@@ -55,6 +66,10 @@ class ModelDownloader(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow<DownloadState>(DownloadState.Idle)
     val state: StateFlow<DownloadState> = _state.asStateFlow()
+    private val tokenStore = DownloadTokenStore(context)
+    private val tokenLock = Mutex()
+    private val _authorization = MutableStateFlow(DownloadAuthorization())
+    val authorization: StateFlow<DownloadAuthorization> = _authorization.asStateFlow()
     private val cancelFlag = AtomicBoolean(false)
     private var job: Job? = null
     private val discardFlag = AtomicBoolean(false)
@@ -68,12 +83,33 @@ class ModelDownloader(
     fun recommend(availableBytes: Long): ModelCatalog.Entry? =
         ModelCatalog.ENTRIES.lastOrNull { it.recommendedAvailableBytes <= availableBytes }
 
-    // Credentials are session-only; remove legacy plaintext persistence.
-    init { prefs.edit().remove("token").apply() }
-
     @Volatile
-    var token: String = ""
-        set(v) { field = v.trim() }
+    private var token: String = ""
+
+    // Never migrate the legacy cleartext preference.
+    init {
+        prefs.edit().remove("token").apply()
+        scope.launch {
+            tokenLock.withLock {
+                if (_authorization.value.loading) {
+                    token = runCatching { tokenStore.load() }.getOrNull().orEmpty()
+                    _authorization.value = DownloadAuthorization(false, token.isNotBlank(), token.isNotBlank())
+                }
+            }
+        }
+    }
+
+    suspend fun setAuthorization(value: String, remember: Boolean): Boolean = withContext(Dispatchers.IO) {
+        tokenLock.withLock {
+            token = value.trim()
+            val saved = runCatching {
+                if (remember && token.isNotBlank()) tokenStore.save(token) else tokenStore.clear()
+            }.getOrDefault(false)
+            if (!saved) runCatching { tokenStore.clear() }
+            _authorization.value = DownloadAuthorization(false, token.isNotBlank(), remember && saved)
+            saved
+        }
+    }
 
     var endpoint: String
         get() = prefs.getString("endpoint", HfClient.DEFAULT_ENDPOINT) ?: HfClient.DEFAULT_ENDPOINT
@@ -101,8 +137,14 @@ class ModelDownloader(
         cancelFlag.set(false)
         discardFlag.set(false)
         workspace = null
-        val selectedEndpoint = endpoint.trim().trimEnd('/').ifBlank { HfClient.DEFAULT_ENDPOINT }
-        val sessionToken = token
+        val official = ModelCatalog.find(id)
+        val selectedEndpoint = if (official != null) HfClient.DEFAULT_ENDPOINT else
+            endpoint.trim().trimEnd('/').ifBlank { HfClient.DEFAULT_ENDPOINT }
+        val sessionToken = if (selectedEndpoint == HfClient.DEFAULT_ENDPOINT) token else ""
+        if (official != null && sessionToken.isBlank()) {
+            _state.value = DownloadState.AuthorizationRequired(id, "请先在模型页接受许可，再填写有读权限的 Token。")
+            return
+        }
         _state.value = DownloadState.Working(id, "正在读取文件列表…", 0, 0, "", 0, 0, 0)
         KeepAliveService.start(context, "正在下载模型…")
         job = scope.launch {
@@ -147,10 +189,6 @@ class ModelDownloader(
             _state.value = DownloadState.Failed("官方模型或带 Token 的下载需要使用 Hugging Face 官方地址。")
             return
         }
-        if (official != null && sessionToken.isBlank()) {
-            _state.value = DownloadState.Failed("请先在 Hugging Face 模型页接受许可，再填写有读权限的 Token。")
-            return
-        }
         val client = HfClient(selectedEndpoint, sessionToken)
         val revision = official?.revision ?: "main"
         val files: List<HfClient.RepoFile>
@@ -162,7 +200,9 @@ class ModelDownloader(
             val all = try {
                 client.listFiles(id, revision)
             } catch (e: HfClient.ApiException) {
-                _state.value = DownloadState.Failed(explainApi(e))
+                _state.value = if (selectedEndpoint == HfClient.DEFAULT_ENDPOINT && e.status in listOf(401, 403)) {
+                    authorizationRequired(id, e.status)
+                } else DownloadState.Failed(explainApi(e))
                 return
             } catch (e: IOException) {
                 _state.value = DownloadState.Failed("无法读取仓库文件列表，请确认服务器地址和网络。")
@@ -249,7 +289,9 @@ class ModelDownloader(
             HfDownloader.Status.CANCELLED ->
                 _state.value = DownloadState.Paused(id)
             HfDownloader.Status.AUTH ->
-                _state.value = DownloadState.Failed("需要登录或先同意许可：在模型页面同意协议，并填入有读权限的 Token。")
+                _state.value = if (selectedEndpoint == HfClient.DEFAULT_ENDPOINT) {
+                    authorizationRequired(id, res.httpStatus)
+                } else DownloadState.Failed("镜像拒绝访问。请切回 Hugging Face 官方地址，或使用公开仓库。")
             HfDownloader.Status.NO_SPACE ->
                 _state.value = DownloadState.Failed("存储空间不够：" + res.message)
             HfDownloader.Status.CHECKSUM ->
@@ -257,6 +299,15 @@ class ModelDownloader(
             else ->
                 _state.value = DownloadState.Failed(res.message)
         }
+    }
+
+    private fun authorizationRequired(repoId: String, status: Int): DownloadState.AuthorizationRequired {
+        val message = when (status) {
+            401 -> "Hugging Face 返回 401。请检查 Token 是否有效，以及创建 Token 的账号是否已取得模型访问权限。"
+            403 -> "Hugging Face 返回 403。请在模型页接受许可，并确认 Token 有权读取该仓库。"
+            else -> "Hugging Face 拒绝访问。请检查账号许可和 Token 权限。"
+        }
+        return DownloadState.AuthorizationRequired(repoId, message)
     }
 
     private fun explainApi(e: HfClient.ApiException): String = when (e.status) {

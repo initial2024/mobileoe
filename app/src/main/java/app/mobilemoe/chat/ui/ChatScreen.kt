@@ -750,11 +750,11 @@ private fun EmptyState(hasModel: Boolean, onOpenModels: () -> Unit, onPick: (Str
                     Text("还没有模型", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "先导入 MobileMoE-*-PTE 里的 model.pte 和分词器文件（tokenizer.json 等），再开始聊天。",
+                        "下载一个 MobileMoE 模型后，就能在手机上离线聊天。",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Spacer(Modifier.height(12.dp))
-                    Button(onClick = onOpenModels) { Text("去导入模型") }
+                    Button(onClick = onOpenModels) { Text("获取模型") }
                 }
             }
         } else {

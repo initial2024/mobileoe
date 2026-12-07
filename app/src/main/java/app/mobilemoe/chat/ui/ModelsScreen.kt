@@ -129,10 +129,12 @@ fun ModelsScreen(onBack: () -> Unit) {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            DownloadSection()
+
             SectionTitle("已安装的模型")
             if (models.isEmpty()) {
                 Text(
-                    "还没有模型。按下面的方式导入 MobileMoE-S/M/L-PTE 里的文件。",
+                    "还没有模型。可以一键下载，或导入已有的 PTE 文件。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -228,8 +230,6 @@ fun ModelsScreen(onBack: () -> Unit) {
                     }
                 }
             }
-
-            DownloadSection()
 
             if (adbDir != null) {
                 Text(
