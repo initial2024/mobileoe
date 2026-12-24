@@ -4,7 +4,7 @@ c0ea4a896d2c8c394b29f9427589996db826cd501c512279ff0ed3ef48fabbe5  ./LICENSE.md
 f7175e8f46a0e80f62a4e0ee47b1067bd3317261872e0c4db78b3d7aa942fd8a  ./NOTICE.md
 73fddac5bdddeb428a1d00ddd4e611acbe4b37aa11741801cb10652d5adda9d7  ./README.md
 98d558b353ffb84aa2e6516863e7c799458ae9c71bacdf97de8730dd9b955d40  ./build.sh
-c3bb7249d0149470accbe090782313fbc704ef5959c79c931b2a8c6b9100e57b  ./java/app/mobilemoe/vulkan/SmokeActivity.java
+c23c4526efedb1176018c461022992b3dea1b8de8323cb81d9531838939dc11b  ./java/app/mobilemoe/vulkan/SmokeActivity.java
 6dda56961d246f77e7160338d9acb312b728437e9ecf142113730bfc1d7e23a1  ./smoke.comp
 79bdb77d1b1542eac12d89f7c8337b2ab7c14bb76be78cf94d33d8d31ebaaa7d  ./smoke.cpp
 eadaec315b767b07bf4993c83265a47408fcbbfa8bb723dc385c084c5399a7ab  ./smoke_jni.cpp
