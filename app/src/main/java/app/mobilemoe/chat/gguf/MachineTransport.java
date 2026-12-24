@@ -20,11 +20,11 @@ public final class MachineTransport implements AutoCloseable {
  }
  public static final class Result {
   public final String answer,thinking;
-  public final int prompt,cache,generated,dropped,priorCommon,priorTokens,totalPrompt;
+  public final int prompt,cache,generated,dropped,priorCommon,priorTokens,totalPrompt,draft,accepted;
   public final boolean truncated;
   public final double prefill,decode;
-  Result(String answer,String thinking,int prompt,int cache,int generated,int dropped,int priorCommon,int priorTokens,int totalPrompt,boolean truncated,double prefill,double decode){
-   this.answer=answer;this.thinking=thinking;this.prompt=prompt;this.cache=cache;this.generated=generated;this.dropped=dropped;this.priorCommon=priorCommon;this.priorTokens=priorTokens;this.totalPrompt=totalPrompt;this.truncated=truncated;this.prefill=prefill;this.decode=decode;
+  Result(String answer,String thinking,int prompt,int cache,int generated,int dropped,int priorCommon,int priorTokens,int totalPrompt,int draft,int accepted,boolean truncated,double prefill,double decode){
+   this.answer=answer;this.thinking=thinking;this.prompt=prompt;this.cache=cache;this.generated=generated;this.dropped=dropped;this.priorCommon=priorCommon;this.priorTokens=priorTokens;this.totalPrompt=totalPrompt;this.draft=draft;this.accepted=accepted;this.truncated=truncated;this.prefill=prefill;this.decode=decode;
   }
  }
  private static final int MAX_FRAME=65536, MAX_TEXT=16384;
@@ -40,8 +40,9 @@ public final class MachineTransport implements AutoCloseable {
  private final OutputStream out;
  private final Thread reader,err;
  private static final String EOF="\u0000";
- public MachineTransport(Process p,int ctx,Guard g,long readyMs)throws IOException {
-  if(p==null||g==null||(ctx!=512&&ctx!=1024&&ctx!=2048)||readyMs<=0||readyMs>180000)throw new IOException("configuration");
+ public MachineTransport(Process p,int ctx,Guard g,long readyMs)throws IOException {this(p,ctx,g,readyMs,false);}
+ public MachineTransport(Process p,int ctx,Guard g,long readyMs,boolean expectedFused)throws IOException {
+  if(p==null||g==null||!RunProfile.contextAllowed(ctx)||readyMs<=0||readyMs>180000)throw new IOException("configuration");
   child=p;context=ctx;guard=g;out=p.getOutputStream();active=true;
   reader=new Thread(()->readLoop(p.getInputStream()),"mm-machine-stdout");reader.setDaemon(true);reader.start();
   err=new Thread(()->{try(InputStream in=p.getErrorStream()){byte[] b=new byte[4096];while(in.read(b)!=-1){}}catch(IOException ignored){}},"mm-machine-stderr");err.setDaemon(true);err.start();
@@ -52,8 +53,8 @@ public final class MachineTransport implements AutoCloseable {
   },0,200,TimeUnit.MILLISECONDS);
   try{
    Map<String,String> r=read(deadline(readyMs));
-   exact(r,"kind","context");
-   if(!"ready".equals(str(r,"kind"))||number(r,"context")!=ctx)throw new IOException("handshake");
+   exact(r,"kind","context","iq2_fused");
+   if(!"ready".equals(str(r,"kind"))||number(r,"context")!=ctx||number(r,"iq2_fused")!=(expectedFused?1:0))throw new IOException("handshake or IQ2 path unsupported");
    ready=true;idleSince=System.nanoTime();active=false;
   }catch(IOException|RuntimeException e){close();throw new IOException("worker failed to become ready",e);}
  }
@@ -88,7 +89,7 @@ public final class MachineTransport implements AutoCloseable {
  }
  // Worker emits a flat object with ASCII key/value strings, booleans, numeric values.
  // Strict grammar rejects duplicate, unsupported or ambiguous fields.
- private static final Pattern FIELD=Pattern.compile("\\s*\"([a-z_]+)\"\\s*:\\s*(\"[a-zA-Z0-9_]*\"|true|false|-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\\s*");
+ private static final Pattern FIELD=Pattern.compile("\\s*\"([a-z0-9_]+)\"\\s*:\\s*(\"[a-zA-Z0-9_]*\"|true|false|-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\\s*");
  static Map<String,String> parse(String s)throws IOException{
   if(!s.startsWith("{")||!s.endsWith("}"))throw new IOException("object");
   Map<String,String> m=new HashMap<>();int i=1;
@@ -170,7 +171,7 @@ public final class MachineTransport implements AutoCloseable {
      if(prompt<0)throw new IOException("missing plan");answer.add("",true);thought.add("",true);
      int gen=number(r,"generated_n"),cached=number(r,"cache_n"),eval=number(r,"prompt_n");
      if(answer.text.length()==0||gen>tokens||cached>context||eval>context||number(r,"draft_accepted")>number(r,"draft_n"))throw new IOException("invalid receipt");
-     return new Result(answer.text.toString(),thought.text.toString(),eval,cached,gen,dropped,common,prior,prompt,bool(r,"truncated"),decimal(r,"prefill_tps"),decimal(r,"decode_tps"));
+     return new Result(answer.text.toString(),thought.text.toString(),eval,cached,gen,dropped,common,prior,prompt,number(r,"draft_n"),number(r,"draft_accepted"),bool(r,"truncated"),decimal(r,"prefill_tps"),decimal(r,"decode_tps"));
     }else throw new IOException("unknown kind");
    }
   }catch(IOException|RuntimeException e){close();throw new IOException("request stopped; session discarded",e);}

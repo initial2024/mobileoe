@@ -12,6 +12,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -53,18 +55,22 @@ import kotlinx.coroutines.withContext
 }
 
 @Composable private fun UserBubble(question: String) {
+    val clipboard = LocalClipboardManager.current
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = MaterialTheme.shapes.medium,
             modifier = Modifier.widthIn(max = 310.dp)) {
             Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
                 Text("我", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
                 SelectionContainer { Text(question, color = MaterialTheme.colorScheme.onPrimaryContainer) }
+                TextButton(onClick = { clipboard.setText(AnnotatedString(question)) }, contentPadding = PaddingValues(0.dp)) { Text("复制", style = MaterialTheme.typography.labelSmall) }
             }
         }
     }
 }
 
 @Composable private fun AssistantBubble(answer: String, status: String? = null, remove: (() -> Unit)? = null) {
+    val clipboard = LocalClipboardManager.current
+    val finalAnswer = remember(answer) { RunProfile.splitThought(answer).answer }
     Surface(Modifier.fillMaxWidth(0.94f), color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.medium) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -72,6 +78,8 @@ import kotlinx.coroutines.withContext
                 if (remove != null) TextButton(onClick = remove, contentPadding = PaddingValues(0.dp)) { Text("移除本轮", style = MaterialTheme.typography.labelSmall) }
             }
             if (answer.isNotEmpty()) LocalAnswer(answer)
+            if (finalAnswer.isNotEmpty()) TextButton(onClick = { clipboard.setText(AnnotatedString(finalAnswer)) },
+                contentPadding = PaddingValues(0.dp)) { Text("复制回答", style = MaterialTheme.typography.labelSmall) }
             if (status != null) Text(status, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
@@ -100,6 +108,8 @@ import kotlinx.coroutines.withContext
     var tokens by remember { mutableStateOf(128) }
     var thinking by remember { mutableStateOf(false) }
     var prefillLarge by remember { mutableStateOf(false) }
+    var lookup by remember { mutableStateOf(false) }
+    var fused by remember { mutableStateOf(false) }
     var options by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf<String?>(null) }
@@ -226,6 +236,14 @@ import kotlinx.coroutines.withContext
                 if (machineReady) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(512,1024,2048).forEach { c -> FilterChip(selected = ctx == c, onClick = { experiment.cancel(); ctx = c }, label = { Text("$c 上下文") }, enabled = !locked) }
                 }
+                if (machineReady) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(4096,8192).forEach { c -> FilterChip(selected = ctx == c, onClick = { experiment.cancel(); ctx = c }, label = { Text("$c 实验") }, enabled = !locked) }
+                    }
+                    FilterChip(selected = lookup, onClick = { experiment.cancel(); lookup = !lookup; if (lookup) fused = false }, label = { Text("N-gram 推测（实验）") }, enabled = !locked)
+                    FilterChip(selected = fused, onClick = { experiment.cancel(); fused = !fused; if (fused) lookup = false }, label = { Text("IQ2融合核（实验）") }, enabled = !locked)
+                    Text("实验上下文仍受6GiB/1.5GiB、热状态和180秒保护；推测只对重复模式可能有效。", style = MaterialTheme.typography.labelSmall)
+                }
                 Text(if (machineReady) "上下文由原生分词计数；未通过资源门禁自动停止。" else "单轮512ctx；8线程和较大预填不保证更快。", style = MaterialTheme.typography.labelSmall)
             }
             LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -256,7 +274,7 @@ import kotlinx.coroutines.withContext
                 if (busy) OutlinedButton(onClick = { experiment.cancel(); status = "停止中…" }) { Text("停止") }
                 else Button(enabled = ready && !storageBusy && turns.size < HistoryCodec.MAX_TURNS && prompt.isNotBlank(), onClick = {
                     activeQuestion = prompt; reply = ""
-                    val profile = RunProfile(threads, tokens, thinking, prefillLarge)
+                    val profile = RunProfile(threads, tokens, thinking, prefillLarge, machineReady && lookup, machineReady && fused)
                     busy = if (machineReady) experiment.generateSession(prompt, profile, ctx, turns.toList(), listener)
                         else experiment.generate(prompt, profile, listener)
                     if (busy) { status = "准备生成"; prompt = "" }

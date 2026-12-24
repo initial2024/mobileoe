@@ -82,11 +82,14 @@
                  break;
              }
              result = rd.next(should_stop);
-@@ -352,6 +371,125 @@
+@@ -352,6 +371,132 @@
      return matches;
  }
  
 +
++#if defined(__aarch64__)
++extern "C" int mobilemoe_iq2_fused_active(void);
++#endif
 +// Offline app machine protocol. Full retained history supplied per request; native server owns KV.
 +// stdout records are prefixed; content bytes hex-encoded so split UTF-8 never corrupts JSON.
 +static void mobilemoe_emit(const json & value) {
@@ -137,11 +140,15 @@
 +static int mobilemoe_machine_loop(cli_context & cli, const common_params & params) {
 +    const auto meta = cli.ctx_server.get_meta();
 +    if (meta.has_mtmd || !params.simple_io || params.n_parallel != 1 || params.ctx_shift ||
-+            (meta.slot_n_ctx != 512 && meta.slot_n_ctx != 1024 && meta.slot_n_ctx != 2048)) {
++            (meta.slot_n_ctx != 512 && meta.slot_n_ctx != 1024 && meta.slot_n_ctx != 2048 && meta.slot_n_ctx != 4096 && meta.slot_n_ctx != 8192)) {
 +        mobilemoe_emit({{"kind","fatal"},{"code","unsupported_configuration"}});
 +        return 1;
 +    }
-+    mobilemoe_emit({{"kind","ready"},{"context",meta.slot_n_ctx}});
++    int actual_iq2_fused = 0;
++#if defined(__aarch64__)
++    actual_iq2_fused = mobilemoe_iq2_fused_active();
++#endif
++    mobilemoe_emit({{"kind","ready"},{"context",meta.slot_n_ctx},{"iq2_fused",actual_iq2_fused}});
 +    cli.defaults.cache_prompt = true;
 +    int64_t last_id = 0;
 +    llama_tokens prior_prompt;
@@ -208,7 +215,7 @@
  static constexpr size_t FILE_GLOB_MAX_RESULTS = 100;
  
  // satisfies -Wmissing-declarations
-@@ -401,23 +539,34 @@
+@@ -401,23 +546,34 @@
      SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
  #endif
  

@@ -1,0 +1,81 @@
+--- a/ggml/src/ggml-cpu/arch/arm/quants.c
++++ b/ggml/src/ggml-cpu/arch/arm/quants.c
+@@ -3557,4 +3557,78 @@
++// Experimental exact signed-grid fusion. Off unless explicitly enabled at process startup.
++#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
++static int mobilemoe_iq2_enabled;
++_Alignas(64) static int8_t mobilemoe_iq2_signed[256][128][8];
++__attribute__((constructor)) static void mobilemoe_iq2_init(void) {
++    const char * opt = getenv("MOBILEMOE_IQ2_FUSED");
++    if (!opt || strcmp(opt, "1") != 0) return;
++    for (unsigned g = 0; g < 256; ++g)
++        for (unsigned s = 0; s < 128; ++s)
++            for (unsigned j = 0; j < 8; ++j)
++                mobilemoe_iq2_signed[g][s][j] = (int8_t) ((int) ((iq2xxs_grid[g] >> (j*8)) & 255) * (int) keven_signs_q2xs[8*s+j]);
++    mobilemoe_iq2_enabled = 1;
++}
++static void mobilemoe_iq2_fused_dot(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    assert(n % QK_K == 0);
++    assert(nrc == 1);
++    UNUSED(nrc);
++    UNUSED(bx);
++    UNUSED(by);
++    UNUSED(bs);
++
++    const block_iq2_xxs * GGML_RESTRICT x = vx;
++    const block_q8_K    * GGML_RESTRICT y = vy;
++
++    const int nb = n / QK_K;
++
++
++    uint32_t aux32[4];
++    const uint8_t * aux8 = (const uint8_t *)aux32;
++
++    ggml_int8x16x4_t q2u;
++    ggml_int8x16x4_t q8b;
++
++    float sumf = 0;
++    for (int i = 0; i < nb; ++i) {
++        const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
++        const uint16_t * GGML_RESTRICT q2 = x[i].qs;
++        const int8_t   * GGML_RESTRICT q8 = y[i].qs;
++        float sumf1 = 0, sumf2 = 0;
++        for (int ib32 = 0; ib32 < QK_K/32; ib32 += 2) {
++            q8b = ggml_vld1q_s8_x4(q8); q8 += 64;
++            memcpy(aux32, q2, 4*sizeof(uint32_t)); q2 += 8;
++            q2u.val[0] = vcombine_s8(vld1_s8(mobilemoe_iq2_signed[aux8[0]][(aux32[1] >> 0) & 127]), vld1_s8(mobilemoe_iq2_signed[aux8[1]][(aux32[1] >> 7) & 127]));
++            q2u.val[1] = vcombine_s8(vld1_s8(mobilemoe_iq2_signed[aux8[2]][(aux32[1] >> 14) & 127]), vld1_s8(mobilemoe_iq2_signed[aux8[3]][(aux32[1] >> 21) & 127]));
++            q2u.val[2] = vcombine_s8(vld1_s8(mobilemoe_iq2_signed[aux8[8]][(aux32[3] >> 0) & 127]), vld1_s8(mobilemoe_iq2_signed[aux8[9]][(aux32[3] >> 7) & 127]));
++            q2u.val[3] = vcombine_s8(vld1_s8(mobilemoe_iq2_signed[aux8[10]][(aux32[3] >> 14) & 127]), vld1_s8(mobilemoe_iq2_signed[aux8[11]][(aux32[3] >> 21) & 127]));
++            const int32x4_t p1 = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), q2u.val[0], q8b.val[0]), q2u.val[1], q8b.val[1]);
++            const int32x4_t p2 = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), q2u.val[2], q8b.val[2]), q2u.val[3], q8b.val[3]);
++            sumf1 += vaddvq_s32(p1) * (0.5f + (aux32[1] >> 28));
++            sumf2 += vaddvq_s32(p2) * (0.5f + (aux32[3] >> 28));
++        }
++        sumf += d*(sumf1 + sumf2);
++    }
++    *s = 0.25f * sumf;
++
++}
++
++#endif
++// Queried by the paired machine-mode CLI, never inferred from selected UI option.
++int mobilemoe_iq2_fused_active(void);
++int mobilemoe_iq2_fused_active(void) {
++#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
++    return mobilemoe_iq2_enabled;
++#else
++    return 0;
++#endif
++}
++
+ void ggml_vec_dot_iq2_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
++    if (mobilemoe_iq2_enabled) {
++        mobilemoe_iq2_fused_dot(n, s, bs, vx, bx, vy, by, nrc);
++        return;
++    }
++#endif
+     assert(n % QK_K == 0);
+     assert(nrc == 1);
+     UNUSED(nrc);

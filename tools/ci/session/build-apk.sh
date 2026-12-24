@@ -2,7 +2,7 @@
 set -euo pipefail
 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 test "$GITHUB_REPOSITORY" = initial2024/mobileoe
-test "$GITHUB_REF_NAME" = experiment/mobilemoe-v2-session22-20261224
+test "$GITHUB_REF_NAME" = experiment/mobilemoe-v2-research23-20261225
 test "$GITHUB_RUN_ATTEMPT" = 1
 test -n "$GH_TOKEN"
 sdk="${ANDROID_HOME:?missing SDK}"
@@ -29,6 +29,9 @@ echo '983f885a7f24441b7c1641fe9b0f08c10125b81a608e95847e39cf52b92c19d3  app/src/
 src=app/src/main/java/app/mobilemoe/chat/gguf
 javac -d "$tmp/session-tests" "$src/MachineTransport.java" "$src/HistoryCodec.java" "$src/RunProfile.java" "$src/MarkdownRuns.java" tools/ci/session/MachineTest.java tools/ci/session/MarkdownTest.java
 (cd tools/ci/session && java -cp "$tmp/session-tests" app.mobilemoe.chat.gguf.MachineTest && java -cp "$tmp/session-tests" app.mobilemoe.chat.gguf.MarkdownTest) | tee "$out/SESSION-TESTS.txt"
+# Patched-function lane semantics, host emulation only, not ARM execution.
+gcc -O2 -std=c11 -Wall -Wextra -Werror tools/ci/session/lane-test.c -o "$tmp/lane-test"
+(env -u MOBILEMOE_IQ2_FUSED "$tmp/lane-test"; MOBILEMOE_IQ2_FUSED=0 "$tmp/lane-test"; MOBILEMOE_IQ2_FUSED=invalid "$tmp/lane-test"; MOBILEMOE_IQ2_FUSED=1 "$tmp/lane-test") | tee -a "$out/SESSION-TESTS.txt"
 # Exact official upstream, no weights. Standard runner preinstalled NDK verified by native script.
 git clone --depth 1 --branch b9590 https://github.com/ggml-org/llama.cpp.git "$tmp/upstream"
 test "$(git -C "$tmp/upstream" rev-parse HEAD)" = d2462f8f7ac6d80070a587ffebf6cd73730f4280
@@ -43,7 +46,7 @@ for d in vendor ggml; do
 done
 # Original optional Pyodide asset fetch omitted; no network Python/model data. Only Java/Gradle dependencies.
 gradle :app:testDebugUnitTest :app:assembleRelease --console=plain --no-daemon \
- -Pmoe.versionCode=1 -Pmoe.versionName=2.2.0-session.1
+ -Pmoe.versionCode=3 -Pmoe.versionName=2.3.0-research.1
 shopt -s nullglob
 apks=(app/build/outputs/apk/release/*-unsigned.apk)
 test "${#apks[@]}" = 1
@@ -53,23 +56,14 @@ python3 tools/ci/session/verify-apk.py apk "$unsigned" "$bt/aapt" | tee "$out/VE
 cat "$out/SESSION-TESTS.txt" >> "$out/VERIFY.txt"
 tail -5 "$out/NATIVE-BUILD.txt" >> "$out/VERIFY.txt"
 sha256sum "$unsigned" | tee -a "$out/VERIFY.txt"
-"$bt/zipalign" -P 16 -f 4 "$unsigned" "$tmp/aligned.apk"
-# New temporary key only for this test package. Never export keys. No stable key or repo secret used.
-pass=$(openssl rand -hex 24)
-echo "::add-mask::$pass"
-export MMOE_TEST_PASS="$pass"
-keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$tmp/experiment.p12" \
- -storepass "$MMOE_TEST_PASS" -keypass "$MMOE_TEST_PASS" -alias experiment \
- -keyalg RSA -keysize 2048 -validity 3650 -dname 'CN=MobileMoE V2 experiment test only'
-apk="$out/MobileMoEChat-V2.2-session-arm64.apk"
-"$bt/apksigner" sign --ks "$tmp/experiment.p12" --ks-key-alias experiment \
- --ks-pass env:MMOE_TEST_PASS --key-pass env:MMOE_TEST_PASS \
- --min-sdk-version 26 --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true \
- --out "$apk" "$tmp/aligned.apk"
-unset MMOE_TEST_PASS pass
-"$bt/apksigner" verify --min-sdk-version 26 --verbose --print-certs "$apk" | tee -a "$out/VERIFY.txt"
-grep -Fq 'Verified using v2 scheme (APK Signature Scheme v2): true' "$out/VERIFY.txt"
+apk="$out/MobileMoEChat-V2.3-research-unsigned-arm64.apk"
+"$bt/zipalign" -P 16 -f 4 "$unsigned" "$apk"
 "$bt/zipalign" -c -P 16 -v 4 "$apk" | tail -3 | tee -a "$out/VERIFY.txt"
 python3 tools/ci/session/verify-apk.py apk "$apk" "$bt/aapt" | tee -a "$out/VERIFY.txt"
-printf 'source_commit=%s\ntest_signature_only=true\nreal_device_app_test=NOT_RUN\n' "$GITHUB_SHA" >> "$out/VERIFY.txt"
-(cd "$out" && sha256sum MobileMoEChat-V2.2-session-arm64.apk VERIFY.txt > SHA256SUMS)
+if "$bt/apksigner" verify --min-sdk-version 26 "$apk" > "$tmp/unexpected-sign.txt" 2>&1; then
+  echo "ERROR unsigned delivery unexpectedly verifies"; exit 1
+fi
+grep -Fq 'PASS actual ARM64 compiled quant object contains SDOT and fused-active symbol' "$out/NATIVE-BUILD.txt"
+echo 'PASS actual ARM64 compiled quant object contains SDOT and fused-active symbol' | tee -a "$out/VERIFY.txt"
+printf 'source_commit=%s\nowner_signing_required=true\nno_ci_signing_key=true\nreal_device_app_test=NOT_RUN\n' "$GITHUB_SHA" >> "$out/VERIFY.txt"
+(cd "$out" && sha256sum MobileMoEChat-V2.3-research-unsigned-arm64.apk VERIFY.txt > SHA256SUMS)

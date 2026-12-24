@@ -13,9 +13,10 @@ test -z "$(git -C "$upstream" status --porcelain)"
 mkdir -p "$out"
 git -C "$upstream" worktree add --detach "$out/source" d2462f8f7ac6d80070a587ffebf6cd73730f4280
 cd "$out/source"
-git apply --check "$here/defer-mmap.patch" "$here/machine-cli.patch"
-git apply "$here/defer-mmap.patch" "$here/machine-cli.patch"
-test "$(git diff --name-only | LC_ALL=C sort | paste -sd,)" = src/llama-mmap.cpp,tools/cli/cli.cpp
+test "$(git hash-object ggml/src/ggml-cpu/arch/arm/quants.c)" = fe621332970829fc446107cdc3ef3b06eff81ee7
+git apply --check "$here/defer-mmap.patch" "$here/machine-cli.patch" "$here/iq2-fused.patch"
+git apply "$here/defer-mmap.patch" "$here/machine-cli.patch" "$here/iq2-fused.patch"
+test "$(git diff --name-only | LC_ALL=C sort | paste -sd,)" = ggml/src/ggml-cpu/arch/arm/quants.c,src/llama-mmap.cpp,tools/cli/cli.cpp
 cmake -S . -B "$out/build" -G Ninja \
  -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-34 -DANDROID_STL=c++_static \
@@ -27,6 +28,23 @@ cmake -S . -B "$out/build" -G Ninja \
  -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF \
  -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_LLGUIDANCE=OFF -DMTMD_VIDEO=OFF
 cmake --build "$out/build" --target llama-cli --parallel 2
+# Verify actual ARM64 compiled object contains SDOT and active receipt function.
+objdump="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+nm="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+test -x "$objdump" && test -x "$nm"
+mapfile -t objects < <(find "$out/build" -path '*/arch/arm/quants.c.o' -type f)
+test "${#objects[@]}" -ge 1
+found=0
+for obj in "${objects[@]}"; do
+  "$nm" "$obj" > "$out/quant-symbols.txt"
+  if grep -Fq mobilemoe_iq2_fused_active "$out/quant-symbols.txt"; then
+    "$objdump" --mattr=+dotprod -d "$obj" > "$out/quant-disassembly.txt"
+    grep -Eq '[[:space:]]sdot[[:space:]]' "$out/quant-disassembly.txt"
+    found=1; break
+  fi
+done
+test "$found" = 1
+echo 'PASS actual ARM64 compiled quant object contains SDOT and fused-active symbol'
 bin="$out/libllama_machine.so"
 cp "$out/build/bin/llama-cli" "$bin"
 "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$bin"
@@ -45,7 +63,7 @@ d=subprocess.check_output(['readelf','-dW',str(p)],text=True)
 deps=re.findall(r'NEEDED.*\[(.*?)\]',d)
 assert deps and set(deps)<= {'libc.so','libm.so','libdl.so','liblog.so','libandroid.so'}
 assert not re.search(r'\((?:RPATH|RUNPATH)\)',d)
-assert all(marker in b for marker in [b'MOBILEMOE_DEFER_MMAP',b'MOBILEMOE_MACHINE',b'MMOE_JSON',b'dropped_pairs'])
+assert all(marker in b for marker in [b'MOBILEMOE_DEFER_MMAP',b'MOBILEMOE_MACHINE',b'MMOE_JSON',b'dropped_pairs',b'MOBILEMOE_IQ2_FUSED',b'iq2_fused'])
 print('PASS static ARM64 Android ELF checks; device inference untested')
 PY2
 sha256sum "$bin" | awk '{print $1}' > "$out/MACHINE_SHA256"

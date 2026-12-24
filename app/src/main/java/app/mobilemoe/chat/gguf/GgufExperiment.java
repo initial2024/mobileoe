@@ -23,9 +23,9 @@ public final class GgufExperiment {
  private final Object machineLock=new Object();
  private volatile MachineOwner machine;
  private static final class MachineOwner {
-  final Process child;final EngineLease lease;final MachineTransport transport;final String profile;
+  final Process child;final EngineLease lease;final MachineTransport transport;final String profile,pid;
   final java.util.concurrent.atomic.AtomicLong peak;
-  MachineOwner(Process p,EngineLease l,MachineTransport t,String key,java.util.concurrent.atomic.AtomicLong peak){child=p;lease=l;transport=t;profile=key;this.peak=peak;}
+  MachineOwner(Process p,EngineLease l,MachineTransport t,String key,String pid,java.util.concurrent.atomic.AtomicLong peak){child=p;lease=l;transport=t;profile=key;this.pid=pid;this.peak=peak;}
  }
  private File machineBinary(){return new File(context.getApplicationInfo().nativeLibraryDir,"libllama_machine.so");}
  private String machineDigest() throws IOException {
@@ -67,9 +67,10 @@ public final class GgufExperiment {
     "--reasoning",profile.thinking?"on":"off","-n",Integer.toString(profile.tokens)));
    // Context <= actual SWA window (1024): preserve full KV to avoid needless early checkpoints.
    if(ctx<=1024)cmd.add("--swa-full");
+   cmd.addAll(profile.speculativeArgs());
    ProcessBuilder pb=new ProcessBuilder(cmd);pb.directory(context.getFilesDir());
    Iterator<String> it=pb.environment().keySet().iterator();while(it.hasNext()){String k=it.next();if(k.startsWith("LLAMA_ARG_")||k.startsWith("MOBILEMOE_"))it.remove();}
-   pb.environment().put("MOBILEMOE_DEFER_MMAP","1");pb.environment().put("MOBILEMOE_MACHINE","1");
+   pb.environment().put("MOBILEMOE_DEFER_MMAP","1");pb.environment().put("MOBILEMOE_MACHINE","1");if(profile.fused)pb.environment().put("MOBILEMOE_IQ2_FUSED","1");
    p=pb.start();process=p;final Process child=p;
    FutureTask<String> fr=new FutureTask<>(()->readPid(child.getInputStream()));new Thread(fr,"mm-machine-pid").start();
    String pid=fr.get(2,TimeUnit.SECONDS);ProcCounters first=procSample(pid);
@@ -82,22 +83,22 @@ public final class GgufExperiment {
     peak.accumulateAndGet(rss,Math::max);
     if(rss>HARD||field(status,"RssAnon")+field(status,"RssShmem")>cap)throw new IOException("memory cap");
    };
-   MachineTransport t=new MachineTransport(child,ctx,guard,180000);
-   MachineOwner owner=new MachineOwner(child,lease,t,key,peak);
+   MachineTransport t=new MachineTransport(child,ctx,guard,180000,profile.fused);
+   MachineOwner owner=new MachineOwner(child,lease,t,key,pid,peak);
    synchronized(machineLock){machine=owner;}reapMachine(owner);handed=true;return owner;
   }finally{
    if(!handed){if(p!=null){p.destroyForcibly();try{if(!p.waitFor(5,TimeUnit.SECONDS)){final Process unreaped=p;new Thread(()->{try{unreaped.waitFor();lease.close();}catch(InterruptedException e){Thread.currentThread().interrupt();}},"mm-machine-failed-reaper").start();throw new IOException("stop unconfirmed");}}catch(InterruptedException e){Thread.currentThread().interrupt();throw new IOException("stop unconfirmed",e);} }process=null;lease.close();}
   }
  }
  public boolean generateSession(String input,RunProfile profile,int ctx,List<HistoryCodec.Turn> history,Listener l){
-  if(profile==null||history==null||l==null||!machineAvailable()||(ctx!=512&&ctx!=1024&&ctx!=2048))return false;
+  if(profile==null||history==null||l==null||!machineAvailable()||!RunProfile.contextAllowed(ctx))return false;
   try{MachineTransport.requestBytes(1,profile.tokens,history,input);}catch(IOException e){main.post(()->l.done(false,"问题为空或UTF-8输入超过16KiB"));return false;}
   if(!begin())return false;
   final List<HistoryCodec.Turn> snapshot=new ArrayList<>(history);
   new Thread(()->{
    boolean ok=false;String result="会话未完成，已安全停止";MachineOwner owner=null;
    try{
-    String key=ctx+":"+profile.threads+":"+profile.batch+":"+profile.microbatch+":"+profile.thinking;
+    String key=ctx+":"+profile.threads+":"+profile.batch+":"+profile.microbatch+":"+profile.thinking+":"+profile.lookup+":"+profile.fused;
     owner=machine;
     if(owner!=null&&(!owner.transport.alive()||!owner.profile.equals(key))){
      owner.transport.close();if(!owner.transport.awaitStopped(5000))throw new IOException("old worker");
@@ -105,8 +106,9 @@ public final class GgufExperiment {
      owner=null;
     }
     if(cancel.get()||!ready())throw new IOException("cancel or model unavailable");
-    if(owner==null){state(l,"正在加载CPU本地会话");owner=createMachine(profile,ctx,key);}
+    if(owner==null){state(l,"正在加载CPU本地会话"+(profile.fused?" · IQ2融合实验":""));owner=createMachine(profile,ctx,key);}
     else state(l,"复用本地会话，正在计算");
+    ProcCounters before=null;try{before=procSample(owner.pid);}catch(Exception unavailable){}
     final boolean[] thought={false},answer={false};
     MachineTransport.Result r=owner.transport.request(snapshot,input,profile.tokens,180000,(ch,part)->{
      String prefix="";
@@ -115,8 +117,9 @@ public final class GgufExperiment {
      final String delta=prefix+part;main.post(()->{if(!cancel.get())l.delta(delta);});
     });
     if(cancel.get())throw new IOException("cancel");
+    String io="I/O/CPU=未知";try{if(before!=null)io=before.delta(procSample(owner.pid));}catch(Exception unavailable){}
     ok=true;result=String.format(Locale.ROOT,"预填 %.2f t/s · 生成 %.2f t/s · KV复用 %d token · RSS %.2f GiB",r.prefill,r.decode,r.cache,(double)owner.peak.get()/GIB)+
-       "\n原生预填="+r.prompt+" · 前次原始提示共同前缀="+r.priorCommon+"/"+r.priorTokens+" · 本轮提示="+r.totalPrompt+" · 实际生成="+r.generated+" · 丢弃历史对="+r.dropped+(r.truncated?" · 达到生成限制":"");
+       "\n原生预填="+r.prompt+" · 前次原始提示共同前缀="+r.priorCommon+"/"+r.priorTokens+" · 本轮提示="+r.totalPrompt+" · 实际生成="+r.generated+" · 草稿通过="+r.accepted+"/"+r.draft+" · 丢弃历史对="+r.dropped+(r.truncated?" · 达到生成限制":"")+(profile.fused?" · IQ2融合已确认":"")+"\n"+io;
    }catch(Exception e){if(owner!=null)owner.transport.close();if(cancel.get())result="已取消并释放会话";}
    finally{finish(l,ok,result);}
   },"gguf-machine-call").start();return true;
