@@ -1,2 +1,2 @@
-Required Notice: Copyright 2026 initial2024 — MobileMoE V2 standalone Vulkan operator diagnostic.
+Required Notice: Copyright 2026 initial2024 — MobileMoE V2 standalone Vulkan real expert shape diagnostic.
 Original diagnostic wrapper and build configuration under PolyForm Noncommercial 1.0.0 (LICENSE.md). The pinned upstream ggml/llama.cpp MIT license is preserved (LICENSE-upstream). Vulkan-Headers and SPIRV-Headers retain their own Apache/MIT notices and are used as build dependencies only. This test links original ggml code and platform Vulkan APIs; no model or stable app code included.

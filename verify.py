@@ -19,7 +19,7 @@ if sys.argv[1]=='elf':
  print('ELF_CHECK_OK',deps)
 elif sys.argv[1]=='apk':
  p,aapt,lib=sys.argv[2:];bad=command(aapt,'dump','badging',p)
- assert "package: name='app.mobilemoe.vulkanops' versionCode='1' versionName='1.0'" in bad
+ assert "package: name='app.mobilemoe.vulkanops.realshape' versionCode='1' versionName='1.0'" in bad
  assert "sdkVersion:'29'" in bad and "targetSdkVersion:'35'" in bad
  assert "native-code: 'arm64-v8a'" in bad
  perms=command(aapt,'dump','permissions',p)

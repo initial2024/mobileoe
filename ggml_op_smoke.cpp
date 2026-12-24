@@ -2,6 +2,7 @@
 #include "ggml-backend.h"
 #include "ggml-alloc.h"
 #include "ggml-cpu.h"
+#include "quant_blocks.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cctype>
@@ -9,11 +10,13 @@
 #include <cmath>
 #include <cstdio>
 #include <sstream>
+#include <functional>
 #include <iomanip>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <vector>
+std::string query_mali_capabilities();
 struct CD{void operator()(ggml_context*p)const{if(p)ggml_free(p);}};
 struct BD{void operator()(ggml_backend_buffer_t p)const{if(p)ggml_backend_buffer_free(p);}};
 struct ED{void operator()(ggml_backend_t p)const{if(p)ggml_backend_free(p);}};
@@ -48,7 +51,7 @@ static Run compute(ggml_backend_t backend,ggml_type type,int64_t k,int64_t m,int
  if(ggml_backend_graph_compute(backend,graph)!=GGML_STATUS_SUCCESS)throw std::runtime_error("warmup compute");
  ggml_backend_synchronize(backend);
  const double first=ms(t0,Clock::now());
- constexpr int reps=8;std::vector<double> warm;
+ constexpr int reps=5;std::vector<double> warm;
  for(int i=0;i<reps;i++){
   t0=Clock::now();
   if(ggml_backend_graph_compute(backend,graph)!=GGML_STATUS_SUCCESS)throw std::runtime_error("compute");
@@ -59,41 +62,42 @@ static Run compute(ggml_backend_t backend,ggml_type type,int64_t k,int64_t m,int
  t0=Clock::now();
  std::vector<float> result(ggml_nelements(out));ggml_backend_tensor_get(out,result.data(),0,result.size()*sizeof(float));
  ggml_backend_synchronize(backend);
- return {std::move(result),alloc_upload,first,(warm[3]+warm[4])/2,warm[7],ms(t0,Clock::now()),bytes};
+ return {std::move(result),alloc_upload,first,warm[2],warm[4],ms(t0,Clock::now()),bytes};
 }
-static void run(std::ostringstream& log,ggml_backend_t gpu,ggml_backend_t cpu,ggml_type type,int64_t k,int64_t m,int64_t e,int64_t used,int64_t n){
- std::vector<float>w(k*m*e),x(k*used*n);
- for(size_t i=0;i<w.size();i++)w[i]=0.4f*std::sin(float(i%4093)*0.021f)+0.1f;
- for(size_t i=0;i<x.size();i++)x[i]=0.6f*std::cos(float(i%1021)*0.033f);
- std::vector<int32_t>ids(used*n);
- for(int64_t b=0;b<n;b++)for(int64_t j=0;j<used;j++)ids[b*used+j]=static_cast<int32_t>((b+j)%e);
- std::vector<unsigned char> q(ggml_row_size(type,k)*m*e);
- if(type==GGML_TYPE_F32)std::memcpy(q.data(),w.data(),q.size());
- else{
-  std::vector<float>imatrix(k,1.0f);
-  size_t written=ggml_quantize_chunk(type,w.data(),q.data(),0,m*e,k,imatrix.data());
-  if(written!=q.size())throw std::runtime_error("quant length");
+static void run_shape(std::ostringstream& log,ggml_backend_t gpu,ggml_backend_t cpu,ggml_type type,int64_t k,int64_t m,int& completed,const std::function<void(const std::string&)>& progress){
+ constexpr int64_t e=8,used=8;
+ const size_t bv=ggml_blck_size(type),bb=ggml_type_size(type);
+ const mmoe::QuantShape shape{k,m,e,bb,bv};
+ auto q=mmoe::make_quant_blocks(shape,0x13579bdfu+uint32_t(type));
+ if(q.size()!=ggml_row_size(type,k)*m*e||!ggml_validate_row_data(type,q.data(),q.size()))throw std::runtime_error("synthetic quant bytes invalid");
+ log<<"SHAPE "<<ggml_type_name(type)<<" K="<<k<<" M="<<m<<" E="<<e<<" weight_bytes="<<q.size()<<" (resident 8 experts, synthetic, not model weights)\n";
+ progress(log.str());
+ for(const int64_t n:{1,4,8}){
+  std::vector<float>x(k*used*n);for(size_t i=0;i<x.size();i++)x[i]=0.6f*std::cos(float(i%1021)*0.033f);
+  std::vector<int32_t> ids(used*n);for(int64_t b=0;b<n;b++)for(int64_t j=0;j<used;j++)ids[b*used+j]=int32_t((b+j)%e);
+  const Run a=compute(cpu,type,k,m,e,used,n,q,x,ids),b=compute(gpu,type,k,m,e,used,n,q,x,ids);
+  if(a.output.size()!=b.output.size()||a.output.size()!=size_t(m*used*n))throw std::runtime_error("output shape");
+  double err=0,energy=0,max_abs=0;
+  for(size_t i=0;i<a.output.size();i++){
+   if(!std::isfinite(a.output[i])||!std::isfinite(b.output[i]))throw std::runtime_error("nonfinite");
+   double d=double(a.output[i])-b.output[i];err+=d*d;energy+=double(a.output[i])*a.output[i];max_abs=std::max(max_abs,std::abs(d));
+  }
+  if(!std::isfinite(energy)||!std::isfinite(err)||energy<=0)throw std::runtime_error("bad reference");
+  const double nmse=err/energy;
+  log<<"MUL_MAT_ID type="<<ggml_type_name(type)<<" N="<<n<<" NMSE="<<nmse<<" max_abs="<<max_abs<<" result="<<(nmse<=5e-4?"PASS":"FAIL")<<"\n";
+  const std::pair<const char*,const Run*> cases[]={{"CPU",&a},{"Vulkan",&b}};
+  for(const auto& pair:cases){
+   const Run& t=*pair.second;
+   log<<pair.first<<" buffer_bytes="<<t.backend_bytes<<" alloc_upload_ms="<<t.alloc_upload_ms<<" first_ms="<<t.first_ms<<" warm_p50_ms="<<t.warm_p50_ms<<" warm_max_ms="<<t.warm_max_ms<<" download_ms="<<t.download_ms<<"\n";
+  }
+  if(nmse>5e-4){progress(log.str());throw std::runtime_error("NMSE exceeds upstream tolerance");}
+  log<<"COMPLETED_CASES="<<++completed<<"/9\n";progress(log.str());
  }
- const Run a=compute(cpu,type,k,m,e,used,n,q,x,ids),b=compute(gpu,type,k,m,e,used,n,q,x,ids);
- if(a.output.size()!=b.output.size())throw std::runtime_error("output shape");
- double err=0,energy=0,max_abs=0;
- for(size_t i=0;i<a.output.size();i++){
-  if(!std::isfinite(a.output[i])||!std::isfinite(b.output[i]))throw std::runtime_error("nonfinite");
-  const double d=double(a.output[i])-b.output[i];err+=d*d;energy+=double(a.output[i])*a.output[i];max_abs=std::max(max_abs,std::abs(d));
- }
- if(energy<=0)throw std::runtime_error("degenerate reference");
- const double nmse=err/energy;
- log<<"MUL_MAT_ID type="<<ggml_type_name(type)<<" K="<<k<<" M="<<m<<" E="<<e<<" used="<<used<<" N="<<n<<" NMSE="<<nmse<<" max_abs="<<max_abs<<" result="<<(nmse<=5e-4?"PASS":"FAIL")<<"\n";
- const std::pair<const char*,const Run*> cases[]={{"CPU",&a},{"Vulkan",&b}};
- for(const auto& pair:cases) {
-  const Run& t=*pair.second;
-  log<<pair.first<<" buffer_bytes="<<t.backend_bytes<<" alloc_upload_ms="<<t.alloc_upload_ms<<" first_ms="<<t.first_ms<<" warm_p50_ms="<<t.warm_p50_ms<<" warm_max_ms="<<t.warm_max_ms<<" download_ms="<<t.download_ms<<"\n";
- }
- if(nmse>5e-4)throw std::runtime_error("NMSE exceeds upstream tolerance");
 }
-std::string run_ggml_smoke(){
- std::ostringstream log;log<<std::setprecision(8);
+std::string run_ggml_smoke(const std::function<void(const std::string&)>& progress){
+ std::ostringstream log;log<<std::setprecision(8);int completed=0;
  try{
+  log<<query_mali_capabilities();progress(log.str());
   // Static registration is supplied by ggml::ggml; deliberately no dlopen or dynamic backend search.
   ggml_backend_dev_t vk=nullptr;
   for(size_t i=0;i<ggml_backend_dev_count();i++){
@@ -115,11 +119,11 @@ std::string run_ggml_smoke(){
   ggml_backend_dev_props props{};
   ggml_backend_dev_get_props(vk,&props);
   log<<"Direct Vulkan="<<ggml_backend_dev_name(vk)<<" raw_memory_free="<<props.memory_free<<" raw_memory_total="<<props.memory_total<<" host_buffer="<<props.caps.host_buffer<<" buffer_from_host_ptr="<<props.caps.buffer_from_host_ptr<<"\n";
-  run(log,gpu.get(),cpu.get(),GGML_TYPE_F32,256,32,8,2,1);
-  run(log,gpu.get(),cpu.get(),GGML_TYPE_IQ2_XXS,2816,32,8,8,1);
-  run(log,gpu.get(),cpu.get(),GGML_TYPE_IQ2_XXS,2816,32,8,8,4);
-  ggml_quantize_free();
-  log<<"PASS actual selected Vulkan backend small synthetic compute (not model inference or token speed)\n";
+  run_shape(log,gpu.get(),cpu.get(),GGML_TYPE_IQ2_XXS,2816,1408,completed,progress);
+  run_shape(log,gpu.get(),cpu.get(),GGML_TYPE_IQ4_NL,704,2816,completed,progress);
+  run_shape(log,gpu.get(),cpu.get(),GGML_TYPE_Q4_0,704,2816,completed,progress);
+  if(completed!=9)throw std::runtime_error("not all diagnostic cases complete");
+  log<<"PASS_ALL_9 actual Vulkan real-shape synthetic compute (not model token speed)\n";
  }catch(const std::exception&e){log<<"FAIL "<<e.what()<<"\n";}
  return log.str();
 }

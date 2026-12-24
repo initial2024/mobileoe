@@ -4,7 +4,7 @@ umask 077
 trap 'rc=$?; echo "BUILD_FAILED line=$LINENO rc=$rc" >&2; exit "$rc"' ERR
 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 test "$GITHUB_REPOSITORY" = initial2024/mobileoe
-test "$GITHUB_REF_NAME" = experiment/mobilemoe-v2-vulkan-ops-20261224
+test "$GITHUB_REF_NAME" = experiment/mobilemoe-v2-vulkan-realshape-20261224
 test "$GITHUB_RUN_ATTEMPT" = 1
 sha256sum -c SOURCE-SHA256SUMS
 root="$PWD"
@@ -129,8 +129,8 @@ PY
 "$bt/zipalign" -P 16 -f 4 "$tmp/unsigned.apk" "$tmp/aligned.apk"
 pass=$(openssl rand -hex 24);echo "::add-mask::$pass"
 export VULKAN_OPS_PASS="$pass"
-keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$tmp/test.p12" -storepass "$VULKAN_OPS_PASS" -keypass "$VULKAN_OPS_PASS" -alias smoke -keyalg RSA -keysize 2048 -validity 3650 -dname 'CN=MobileMoE GGML Vulkan operator test only'
-apk=deliver/MobileMoE-GGML-Vulkan-Operator-ARM64.apk
+keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$tmp/test.p12" -storepass "$VULKAN_OPS_PASS" -keypass "$VULKAN_OPS_PASS" -alias smoke -keyalg RSA -keysize 2048 -validity 3650 -dname 'CN=MobileMoE GGML Vulkan real-shape test only'
+apk=deliver/MobileMoE-GGML-Vulkan-RealShape-ARM64.apk
 "$bt/apksigner" sign --ks "$tmp/test.p12" --ks-key-alias smoke --ks-pass env:VULKAN_OPS_PASS --key-pass env:VULKAN_OPS_PASS --min-sdk-version 29 --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true --out "$apk" "$tmp/aligned.apk"
 unset VULKAN_OPS_PASS pass
 "$bt/apksigner" verify --min-sdk-version 29 --verbose --print-certs "$apk" | tee -a deliver/VERIFY.txt
@@ -139,4 +139,4 @@ grep -Fq 'Verified using v3 scheme (APK Signature Scheme v3): true' deliver/VERI
 python3 verify.py apk "$apk" "$bt/aapt" "$lib" | tee -a deliver/VERIFY.txt
 test "$(stat -c %s "$apk")" -le 104857600
 printf 'source_commit=%s\nreal_device_ggml_vulkan_compute=NOT_RUN\nTEST_SIGNATURE_ONLY=true\n' "$GITHUB_SHA" >>deliver/VERIFY.txt
-(cd deliver && sha256sum MobileMoE-GGML-Vulkan-Operator-ARM64.apk VERIFY.txt > SHA256SUMS)
+(cd deliver && sha256sum MobileMoE-GGML-Vulkan-RealShape-ARM64.apk VERIFY.txt > SHA256SUMS)

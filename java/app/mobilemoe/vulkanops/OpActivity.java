@@ -25,9 +25,12 @@ import java.io.FileReader;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class OpActivity extends Activity {
- private static native String runNative();
+ public interface ProgressListener { void onProgress(String text); }
+ private static native String runNative(ProgressListener listener);
  private static final AtomicBoolean STARTED=new AtomicBoolean(false);
  private static final AtomicBoolean ACTIVE=new AtomicBoolean(false);
+ private static final Object PROGRESS_LOCK=new Object();
+ private static String partial="No case completed yet";
  private static final long RESERVE=1610612736L, MAX_RSS_KIB=1048576L, MAX_MS=60000;
  private LinearLayout root;
  private TextView result;
@@ -58,12 +61,14 @@ public final class OpActivity extends Activity {
     return wi;
    }
   });
-  TextView title=new TextView(this);title.setText("MobileMoE · 量化GPU检测");title.setTextSize(24);title.setTextColor(Color.BLACK);root.addView(title,line());
-  TextView caption=new TextView(this);caption.setText("独立离线测试 · 不加载模型\nF32 / IQ2_XXS 专家矩阵");caption.setTextSize(16);caption.setTextColor(Color.DKGRAY);root.addView(caption,line());
-  go=new Button(this);go.setText("点击一次 · 运行量化算子检测");go.setTextColor(Color.WHITE);go.setBackgroundColor(Color.rgb(31,78,121));go.setMinHeight(dp(56));go.setEnabled(!STARTED.get());root.addView(go,line());
+  TextView title=new TextView(this);title.setText("MobileMoE · 真实形状GPU检测");title.setTextSize(24);title.setTextColor(Color.BLACK);root.addView(title,line());
+  TextView caption=new TextView(this);caption.setText("独立离线测试 · 不加载模型\n实际形状 IQ2_XXS / IQ4_NL / Q4_0");caption.setTextSize(16);caption.setTextColor(Color.DKGRAY);root.addView(caption,line());
+  go=new Button(this);go.setText("点击一次 · 运行真实形状检测");go.setTextColor(Color.WHITE);go.setBackgroundColor(Color.rgb(31,78,121));go.setMinHeight(dp(56));go.setEnabled(!STARTED.get());root.addView(go,line());
   Button copy=new Button(this);copy.setText("复制当前结果");root.addView(copy,line());
   ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setBackgroundColor(Color.WHITE);
-  result=new TextView(this);receipt=getSharedPreferences("diagnostic",MODE_PRIVATE).getString("last_result",receipt);result.setText(receipt);result.setTextColor(Color.BLACK);result.setTextSize(16);result.setTextIsSelectable(true);result.setPadding(dp(4),dp(16),dp(4),dp(16));scroll.addView(result,new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT));
+  result=new TextView(this);receipt=getSharedPreferences("diagnostic",MODE_PRIVATE).getString("last_result",receipt);
+  if(getSharedPreferences("diagnostic",MODE_PRIVATE).contains("last_result")&&!receipt.startsWith("BLOCKED_")){STARTED.set(true);go.setEnabled(false);}
+  result.setText(receipt);result.setTextColor(Color.BLACK);result.setTextSize(16);result.setTextIsSelectable(true);result.setPadding(dp(4),dp(16),dp(4),dp(16));scroll.addView(result,new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT));
   root.addView(scroll,new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,0,1f));
   setContentView(root,new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT));
   root.requestApplyInsets();
@@ -72,14 +77,18 @@ public final class OpActivity extends Activity {
  }
  @Override protected void onPostResume(){
   super.onPostResume();visible=true;
+  if(!prompted&&STARTED.get()&&!ACTIVE.get()){
+   prompted=true;new Handler(Looper.getMainLooper()).postDelayed(new Runnable(){@Override public void run(){if(visible&&!isFinishing()&&!isDestroyed())report(receipt,true);}},350);
+   return;
+  }
   if(!prompted&&!STARTED.get()){
    prompted=true;
    new Handler(Looper.getMainLooper()).postDelayed(new Runnable(){@Override public void run(){
     if(!visible||isFinishing()||isDestroyed()||STARTED.get())return;
     // Separate window even if the OEM Activity content view fails to render.
     AlertDialog d=new AlertDialog.Builder(OpActivity.this,android.R.style.Theme_Material_Light_Dialog_Alert)
-      .setTitle("量化GPU检测已就绪")
-      .setMessage("离线、不加载模型。最多60秒；点击一次运行检测。\n布局尺寸："+root.getWidth()+"×"+root.getHeight()+" px")
+      .setTitle("真实形状GPU检测已就绪")
+      .setMessage("离线、不加载模型。三种真实形状共9个小测试，最多60秒；点击一次运行。\n布局尺寸："+root.getWidth()+"×"+root.getHeight()+" px")
       .setPositiveButton("运行一次",new DialogInterface.OnClickListener(){@Override public void onClick(DialogInterface x,int which){runOnce();}})
       .setNegativeButton("暂不运行",null).create();
     d.show();
@@ -122,13 +131,13 @@ public final class OpActivity extends Activity {
   if(STARTED.get())return;
   String blocked=gate();if(blocked!=null){report("BLOCKED_"+blocked+" (未运行)",true);return;}
   if(!STARTED.compareAndSet(false,true))return;
-  ACTIVE.set(true);go.setEnabled(false);report("IN_PROGRESS: 若退出后仍显示此内容，上一轮未返回。",false);
+  ACTIVE.set(true);synchronized(PROGRESS_LOCK){partial="No case completed yet";}go.setEnabled(false);report("IN_PROGRESS: 若退出后仍显示此内容，上一轮未返回。",false);
   final long start=SystemClock.elapsedRealtime();
   Thread monitor=new Thread(new Runnable(){@Override public void run(){
    while(ACTIVE.get()){
     String stop=gate();if(stop==null&&SystemClock.elapsedRealtime()-start>MAX_MS)stop="TIMEOUT";
     if(stop!=null&&ACTIVE.compareAndSet(true,false)){
-     persist("STOP_"+stop+" (独立诊断进程停止，无算子结果)");
+     synchronized(PROGRESS_LOCK){persist("STOP_"+stop+" (未完整结束, 以下为已完成部分，非PASS_ALL_9)\n"+partial);}
      android.os.Process.killProcess(android.os.Process.myPid());return;
     }
     SystemClock.sleep(200);
@@ -136,7 +145,16 @@ public final class OpActivity extends Activity {
   }},"ggml-watchdog");monitor.setDaemon(true);monitor.start();
   new Thread(new Runnable(){@Override public void run(){
    String r;
-   try{System.loadLibrary("ggml_smoke");r=runNative();}
+   try{
+       System.loadLibrary("ggml_smoke");
+       r=runNative(new ProgressListener(){@Override public void onProgress(String text){
+        synchronized(PROGRESS_LOCK){
+         if(!ACTIVE.get()) return;
+         if(text==null||text.length()>32768)throw new IllegalArgumentException("progress report");
+         partial=text;persist("IN_PROGRESS (partial, not PASS_ALL_9)\n"+partial);
+        }
+       }});
+      }
    catch(Throwable e){r="FAIL: "+e.getClass().getSimpleName()+": "+e.getMessage();}
    if(!ACTIVE.compareAndSet(true,false))return;
    final String text=r;persist(text);runOnUiThread(new Runnable(){@Override public void run(){report(text,true);}});

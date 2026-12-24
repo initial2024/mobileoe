@@ -1,12 +1,12 @@
-name: MobileMoE Android GGML Vulkan operator diagnostic (one build)
+name: MobileMoE Android GGML Vulkan real expert shape diagnostic (one build)
 on:
   push:
-    branches: ['experiment/mobilemoe-v2-vulkan-ops-20261224']
-    paths: ['.github/workflows/vulkan-ops.yml','build.sh','CMakeLists.txt','ggml_op_smoke.cpp','smoke_jni.cpp','java/**','res/**','AndroidManifest.xml']
+    branches: ['experiment/mobilemoe-v2-vulkan-realshape-20261224']
+    paths: ['.github/workflows/vulkan-realshape.yml','build.sh','CMakeLists.txt','ggml_op_smoke.cpp','smoke_jni.cpp','device_caps.cpp','quant_blocks.hpp','java/**','res/**','AndroidManifest.xml']
 permissions:
   contents: read
 concurrency:
-  group: mobilemoe-v2-vulkan-ops-one
+  group: mobilemoe-v2-vulkan-realshape-one
   cancel-in-progress: false
 jobs:
   build:
@@ -21,9 +21,9 @@ jobs:
         run: bash build.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: MobileMoE-GGML-Vulkan-Operator-ARM64
+          name: MobileMoE-GGML-Vulkan-RealShape-ARM64
           path: |
-            deliver/MobileMoE-GGML-Vulkan-Operator-ARM64.apk
+            deliver/MobileMoE-GGML-Vulkan-RealShape-ARM64.apk
             deliver/SHA256SUMS
             deliver/VERIFY.txt
           if-no-files-found: error
