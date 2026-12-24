@@ -1,7 +1,7 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.mobilemoe.vulkan">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.mobilemoe.vulkanops">
  <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35"/>
- <application android:label="MobileMoE Vulkan Smoke" android:allowBackup="false" android:extractNativeLibs="true">
-  <activity android:name=".SmokeActivity" android:exported="true">
+ <application android:label="@string/app_name" android:allowBackup="false" android:extractNativeLibs="true" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:supportsRtl="true">
+  <activity android:name=".OpActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
    <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
   </activity>
  </application>

@@ -1,31 +1,31 @@
-name: MobileMoE Android Vulkan compute smoke (one build)
+name: MobileMoE Android GGML Vulkan operator diagnostic (one build)
 on:
   push:
-    branches: ['experiment/mobilemoe-v2-vulkan-smoke-20261224']
-    paths: ['.github/workflows/vulkan-smoke.yml', 'build.sh', 'smoke.cpp', 'smoke_jni.cpp', 'smoke.comp', 'java/**', 'AndroidManifest.xml']
+    branches: ['experiment/mobilemoe-v2-vulkan-ops-20261224']
+    paths: ['.github/workflows/vulkan-ops.yml','build.sh','CMakeLists.txt','ggml_op_smoke.cpp','smoke_jni.cpp','java/**','res/**','AndroidManifest.xml']
 permissions:
   contents: read
 concurrency:
-  group: mobilemoe-v2-vulkan-smoke-one-build
+  group: mobilemoe-v2-vulkan-ops-one
   cancel-in-progress: false
 jobs:
   build:
     if: github.run_attempt == 1 && github.repository == 'initial2024/mobileoe'
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Compile and verify independent diagnostics
+      - name: Build model-free ARM64 GGML Vulkan operator test
         run: bash build.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: MobileMoE-Vulkan-Compute-Smoke-ARM64
+          name: MobileMoE-GGML-Vulkan-Operator-ARM64
           path: |
-            deliver/MobileMoE-Vulkan-Compute-Smoke-ARM64.apk
+            deliver/MobileMoE-GGML-Vulkan-Operator-ARM64.apk
             deliver/SHA256SUMS
             deliver/VERIFY.txt
           if-no-files-found: error
           retention-days: 1
-          compression-level: 0
+          compression-level: 6
