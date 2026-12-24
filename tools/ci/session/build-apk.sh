@@ -2,7 +2,7 @@
 set -euo pipefail
 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 test "$GITHUB_REPOSITORY" = initial2024/mobileoe
-test "$GITHUB_REF_NAME" = experiment/mobilemoe-v2-session-20261224
+test "$GITHUB_REF_NAME" = experiment/mobilemoe-v2-session22-20261224
 test "$GITHUB_RUN_ATTEMPT" = 1
 test -n "$GH_TOKEN"
 sdk="${ANDROID_HOME:?missing SDK}"
@@ -27,8 +27,8 @@ python3 tools/ci/session/verify-apk.py materialize "$tmp/runner.zip" app/src/mai
 echo '983f885a7f24441b7c1641fe9b0f08c10125b81a608e95847e39cf52b92c19d3  app/src/main/jniLibs/arm64-v8a/libllama_main.so' | sha256sum -c -
 # Run actual synthetic local child-process tests using the exact app Java source.
 src=app/src/main/java/app/mobilemoe/chat/gguf
-javac -d "$tmp/session-tests" "$src/MachineTransport.java" "$src/HistoryCodec.java" "$src/RunProfile.java" tools/ci/session/MachineTest.java
-(cd tools/ci/session && java -cp "$tmp/session-tests" app.mobilemoe.chat.gguf.MachineTest) | tee "$out/SESSION-TESTS.txt"
+javac -d "$tmp/session-tests" "$src/MachineTransport.java" "$src/HistoryCodec.java" "$src/RunProfile.java" "$src/MarkdownRuns.java" tools/ci/session/MachineTest.java tools/ci/session/MarkdownTest.java
+(cd tools/ci/session && java -cp "$tmp/session-tests" app.mobilemoe.chat.gguf.MachineTest && java -cp "$tmp/session-tests" app.mobilemoe.chat.gguf.MarkdownTest) | tee "$out/SESSION-TESTS.txt"
 # Exact official upstream, no weights. Standard runner preinstalled NDK verified by native script.
 git clone --depth 1 --branch b9590 https://github.com/ggml-org/llama.cpp.git "$tmp/upstream"
 test "$(git -C "$tmp/upstream" rev-parse HEAD)" = d2462f8f7ac6d80070a587ffebf6cd73730f4280
@@ -43,7 +43,7 @@ for d in vendor ggml; do
 done
 # Original optional Pyodide asset fetch omitted; no network Python/model data. Only Java/Gradle dependencies.
 gradle :app:testDebugUnitTest :app:assembleRelease --console=plain --no-daemon \
- -Pmoe.versionCode=1 -Pmoe.versionName=2.1.0-session.1
+ -Pmoe.versionCode=1 -Pmoe.versionName=2.2.0-session.1
 shopt -s nullglob
 apks=(app/build/outputs/apk/release/*-unsigned.apk)
 test "${#apks[@]}" = 1
@@ -61,7 +61,7 @@ export MMOE_TEST_PASS="$pass"
 keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$tmp/experiment.p12" \
  -storepass "$MMOE_TEST_PASS" -keypass "$MMOE_TEST_PASS" -alias experiment \
  -keyalg RSA -keysize 2048 -validity 3650 -dname 'CN=MobileMoE V2 experiment test only'
-apk="$out/MobileMoEChat-V2-session-arm64.apk"
+apk="$out/MobileMoEChat-V2.2-session-arm64.apk"
 "$bt/apksigner" sign --ks "$tmp/experiment.p12" --ks-key-alias experiment \
  --ks-pass env:MMOE_TEST_PASS --key-pass env:MMOE_TEST_PASS \
  --min-sdk-version 26 --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true \
@@ -72,4 +72,4 @@ grep -Fq 'Verified using v2 scheme (APK Signature Scheme v2): true' "$out/VERIFY
 "$bt/zipalign" -c -P 16 -v 4 "$apk" | tail -3 | tee -a "$out/VERIFY.txt"
 python3 tools/ci/session/verify-apk.py apk "$apk" "$bt/aapt" | tee -a "$out/VERIFY.txt"
 printf 'source_commit=%s\ntest_signature_only=true\nreal_device_app_test=NOT_RUN\n' "$GITHUB_SHA" >> "$out/VERIFY.txt"
-(cd "$out" && sha256sum MobileMoEChat-V2-session-arm64.apk VERIFY.txt > SHA256SUMS)
+(cd "$out" && sha256sum MobileMoEChat-V2.2-session-arm64.apk VERIFY.txt > SHA256SUMS)

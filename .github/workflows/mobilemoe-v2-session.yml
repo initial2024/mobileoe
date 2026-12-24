@@ -1,13 +1,13 @@
-name: MobileMoE V2 persistent CPU isolated APK (one build)
+name: MobileMoE V2.2 full-SWA KV chat isolated APK (one build)
 on:
   push:
-    branches: ['experiment/mobilemoe-v2-session-20261224']
+    branches: ['experiment/mobilemoe-v2-session22-20261224']
     paths: ['.github/workflows/mobilemoe-v2-session.yml', 'tools/ci/session/**', 'app/**']
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: mobilemoe-v2-session-once
+  group: mobilemoe-v2-session22-once
   cancel-in-progress: false
 jobs:
   build:
@@ -33,9 +33,9 @@ jobs:
       - name: Deliver signed experimental APK only
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: MobileMoEChat-V2-session-arm64
+          name: MobileMoEChat-V2.2-session-arm64
           path: |
-            ci-out/MobileMoEChat-V2-session-arm64.apk
+            ci-out/MobileMoEChat-V2.2-session-arm64.apk
             ci-out/SHA256SUMS
             ci-out/VERIFY.txt
           if-no-files-found: error

@@ -12,7 +12,7 @@ android {
     // Release is unsigned and signed by an isolated temporary key in the guarded workflow.
 
     defaultConfig {
-        applicationId = "app.mobilemoe.chat.v2session"
+        applicationId = "app.mobilemoe.chat.v2session22"
         minSdk = 26            // the bundled llama_main was built against API 26+
         targetSdk = 34
         versionCode = providers.gradleProperty("moe.versionCode").orNull?.toInt() ?: 1

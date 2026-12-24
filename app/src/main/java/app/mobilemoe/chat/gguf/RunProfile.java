@@ -5,7 +5,7 @@ public final class RunProfile {
  public final int threads,tokens,batch,microbatch;public final boolean thinking;
  public RunProfile(int threads,int tokens,boolean thinking,boolean prefillLarge){
   if(threads!=4&&threads!=6&&threads!=8)throw new IllegalArgumentException("threads");
-  if(tokens!=64&&tokens!=128)throw new IllegalArgumentException("token cap");
+  if(tokens!=64&&tokens!=128&&tokens!=256)throw new IllegalArgumentException("token cap");
   this.threads=threads;this.tokens=tokens;this.thinking=thinking;batch=prefillLarge?32:16;microbatch=prefillLarge?16:8;
  }
  public List<String> args(){

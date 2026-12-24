@@ -20,11 +20,11 @@ public final class MachineTransport implements AutoCloseable {
  }
  public static final class Result {
   public final String answer,thinking;
-  public final int prompt,cache,generated,dropped;
+  public final int prompt,cache,generated,dropped,priorCommon,priorTokens,totalPrompt;
   public final boolean truncated;
   public final double prefill,decode;
-  Result(String answer,String thinking,int prompt,int cache,int generated,int dropped,boolean truncated,double prefill,double decode){
-   this.answer=answer;this.thinking=thinking;this.prompt=prompt;this.cache=cache;this.generated=generated;this.dropped=dropped;this.truncated=truncated;this.prefill=prefill;this.decode=decode;
+  Result(String answer,String thinking,int prompt,int cache,int generated,int dropped,int priorCommon,int priorTokens,int totalPrompt,boolean truncated,double prefill,double decode){
+   this.answer=answer;this.thinking=thinking;this.prompt=prompt;this.cache=cache;this.generated=generated;this.dropped=dropped;this.priorCommon=priorCommon;this.priorTokens=priorTokens;this.totalPrompt=totalPrompt;this.truncated=truncated;this.prefill=prefill;this.decode=decode;
   }
  }
  private static final int MAX_FRAME=65536, MAX_TEXT=16384;
@@ -120,6 +120,7 @@ public final class MachineTransport implements AutoCloseable {
   String pairs="";
   for(int i=history.size()-1;i>=Math.max(0,history.size()-32);i--){
    HistoryCodec.Turn turn=history.get(i);
+   if(turn.truncated)break; // Do not silently convert cutoff into normal completed history; keep only contiguous complete suffix.
    RunProfile.Thought split=RunProfile.splitThought(turn.answer);
    String stage;
    try{stage="{\"role\":\"user\",\"content\":"+quote(turn.question)+"},{\"role\":\"assistant\",\"content\":"+quote(split.answer)+"},";}
@@ -150,15 +151,15 @@ public final class MachineTransport implements AutoCloseable {
   active=true;
   try{
    guard.check();out.write(data);out.flush();
-   int prompt=-1,dropped=-1; Utf8 answer=new Utf8(),thought=new Utf8();
+   int prompt=-1,dropped=-1,common=-1,prior=-1; Utf8 answer=new Utf8(),thought=new Utf8();
    for(;;){
     Map<String,String> r=read(end);String kind=str(r,"kind");
     if("fatal".equals(kind)||"error".equals(kind))throw new IOException("native rejected request");
     if(number(r,"id")!=id)throw new IOException("request mismatch");
     if("plan".equals(kind)){
-     exact(r,"kind","id","context","prompt_tokens","dropped_pairs");
+     exact(r,"kind","id","context","prompt_tokens","dropped_pairs","prior_prompt_common","prior_prompt_tokens");
      if(prompt>=0||number(r,"context")!=context)throw new IOException("plan");
-     prompt=number(r,"prompt_tokens");dropped=number(r,"dropped_pairs");
+     prompt=number(r,"prompt_tokens");dropped=number(r,"dropped_pairs");common=number(r,"prior_prompt_common");prior=number(r,"prior_prompt_tokens");if(common>prompt||common>prior||prior>context)throw new IOException("prefix receipt");
      if(prompt>context-tokens-2||dropped>32)throw new IOException("context overflow");
     }else if("delta".equals(kind)){
      exact(r,"kind","id","channel","hex");if(prompt<0)throw new IOException("missing plan");
@@ -169,7 +170,7 @@ public final class MachineTransport implements AutoCloseable {
      if(prompt<0)throw new IOException("missing plan");answer.add("",true);thought.add("",true);
      int gen=number(r,"generated_n"),cached=number(r,"cache_n"),eval=number(r,"prompt_n");
      if(answer.text.length()==0||gen>tokens||cached>context||eval>context||number(r,"draft_accepted")>number(r,"draft_n"))throw new IOException("invalid receipt");
-     return new Result(answer.text.toString(),thought.text.toString(),eval,cached,gen,dropped,bool(r,"truncated"),decimal(r,"prefill_tps"),decimal(r,"decode_tps"));
+     return new Result(answer.text.toString(),thought.text.toString(),eval,cached,gen,dropped,common,prior,prompt,bool(r,"truncated"),decimal(r,"prefill_tps"),decimal(r,"decode_tps"));
     }else throw new IOException("unknown kind");
    }
   }catch(IOException|RuntimeException e){close();throw new IOException("request stopped; session discarded",e);}

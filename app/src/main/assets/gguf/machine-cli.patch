@@ -82,7 +82,7 @@
                  break;
              }
              result = rd.next(should_stop);
-@@ -352,6 +371,118 @@
+@@ -352,6 +371,125 @@
      return matches;
  }
  
@@ -144,6 +144,8 @@
 +    mobilemoe_emit({{"kind","ready"},{"context",meta.slot_n_ctx}});
 +    cli.defaults.cache_prompt = true;
 +    int64_t last_id = 0;
++    llama_tokens prior_prompt;
++    llama_tokens current_prompt;
 +    std::string line;
 +    for (;;) {
 +        const int read = mobilemoe_read_line(line);
@@ -169,15 +171,19 @@
 +                // Exact same tokenizer path and special-token settings as server_context::tokenize_cli_input.
 +                auto tokens = tokenize_input_prompts(vocab, nullptr, json(formatted.prompt), true, true);
 +                if (tokens.size() != 1) throw std::runtime_error("unexpected prompt");
-+                return tokens[0].get_tokens().size();
++                current_prompt = tokens[0].get_tokens();
++                return current_prompt.size();
 +            };
 +            if (!mobilemoe_plan(cli.messages, static_cast<size_t>(meta.slot_n_ctx), static_cast<size_t>(max_tokens)+2, count, prompt_tokens, dropped)) {
 +                mobilemoe_emit({{"kind","error"},{"id",id},{"code","context_full"},{"prompt_tokens",prompt_tokens}});
 +                continue;
 +            }
++            size_t prior_common = 0;
++            while (prior_common < prior_prompt.size() && prior_common < current_prompt.size() &&
++                    prior_prompt[prior_common] == current_prompt[prior_common]) ++prior_common;
 +            cli.defaults.n_predict = max_tokens;
 +            cli.defaults.sampling.reasoning_budget_tokens = params.enable_reasoning == 1 ? max_tokens/2 : 0;
-+            mobilemoe_emit({{"kind","plan"},{"id",id},{"context",meta.slot_n_ctx},{"prompt_tokens",prompt_tokens},{"dropped_pairs",dropped}});
++            mobilemoe_emit({{"kind","plan"},{"id",id},{"context",meta.slot_n_ctx},{"prompt_tokens",prompt_tokens},{"dropped_pairs",dropped},{"prior_prompt_common",prior_common},{"prior_prompt_tokens",prior_prompt.size()}});
 +            result_timings timings{};
 +            bool completed = false, truncated = false;
 +            const std::string answer = cli.generate_completion(timings, [&](const std::string & bytes, bool thought) {
@@ -187,6 +193,7 @@
 +                mobilemoe_emit({{"kind","error"},{"id",id},{"code","incomplete"}});
 +                return 1; // cancel/release this worker; never silently reuse failed KV
 +            }
++            prior_prompt = current_prompt; // only a successfully finished native turn
 +            mobilemoe_emit({{"kind","done"},{"id",id},{"truncated",truncated},
 +                {"prompt_n",timings.prompt_n},{"cache_n",timings.cache_n},{"generated_n",timings.predicted_n},
 +                {"prefill_tps",timings.prompt_per_second},{"decode_tps",timings.predicted_per_second},
@@ -201,7 +208,7 @@
  static constexpr size_t FILE_GLOB_MAX_RESULTS = 100;
  
  // satisfies -Wmissing-declarations
-@@ -401,23 +532,34 @@
+@@ -401,23 +539,34 @@
      SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
  #endif
  

@@ -15,6 +15,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -40,13 +41,39 @@ import kotlinx.coroutines.withContext
         val rendered = remember(thought.answer) {
             buildAnnotatedString {
                 for (run in MarkdownRuns.parse(thought.answer)) when (run.style) {
-                    MarkdownRuns.Style.BOLD -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(run.text) }
+                    MarkdownRuns.Style.BOLD, MarkdownRuns.Style.HEADING -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(run.text) }
+                    MarkdownRuns.Style.ITALIC -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(run.text) }
                     MarkdownRuns.Style.CODE -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(run.text) }
                     else -> append(run.text)
                 }
             }
         }
         SelectionContainer { Text(rendered, style = MaterialTheme.typography.bodyMedium) }
+    }
+}
+
+@Composable private fun UserBubble(question: String) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = MaterialTheme.shapes.medium,
+            modifier = Modifier.widthIn(max = 310.dp)) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                Text("我", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                SelectionContainer { Text(question, color = MaterialTheme.colorScheme.onPrimaryContainer) }
+            }
+        }
+    }
+}
+
+@Composable private fun AssistantBubble(answer: String, status: String? = null, remove: (() -> Unit)? = null) {
+    Surface(Modifier.fillMaxWidth(0.94f), color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.medium) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("助手 · Gemma 4", style = MaterialTheme.typography.labelSmall)
+                if (remove != null) TextButton(onClick = remove, contentPadding = PaddingValues(0.dp)) { Text("移除本轮", style = MaterialTheme.typography.labelSmall) }
+            }
+            if (answer.isNotEmpty()) LocalAnswer(answer)
+            if (status != null) Text(status, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }
 
@@ -70,7 +97,7 @@ import kotlinx.coroutines.withContext
     var activeQuestion by remember { mutableStateOf("") }
     var reply by remember { mutableStateOf("") }
     var threads by remember { mutableStateOf(6) }
-    var tokens by remember { mutableStateOf(64) }
+    var tokens by remember { mutableStateOf(128) }
     var thinking by remember { mutableStateOf(false) }
     var prefillLarge by remember { mutableStateOf(false) }
     var options by remember { mutableStateOf(false) }
@@ -89,7 +116,8 @@ import kotlinx.coroutines.withContext
                     status = (if (ok) "结束：" else "未完成：") + text
                     if (ok && activeQuestion.isNotEmpty() && reply.isNotEmpty()) {
                         if (turns.size >= HistoryCodec.MAX_TURNS) { status = "本次记录已满，请保存或移除记录"; return }
-                        turns.add(HistoryCodec.Turn(activeQuestion, reply))
+                        val completed = HistoryCodec.Turn(activeQuestion, reply, text.contains("达到生成限制"))
+                        turns.add(completed)
                         activeQuestion = ""; reply = ""
                     }
                 }
@@ -140,7 +168,7 @@ import kotlinx.coroutines.withContext
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("取消") } })
     }
     LaunchedEffect(turns.size, activeQuestion) {
-        val count = turns.size + if (activeQuestion.isNotEmpty()) 1 else 0
+        val count = 2 * turns.size + if (activeQuestion.isNotEmpty()) 2 else 0
         if (count > 0) list.scrollToItem(count - 1)
     }
     Scaffold(topBar = {
@@ -189,7 +217,7 @@ import kotlinx.coroutines.withContext
                     listOf(4,6,8).forEach { t -> FilterChip(selected = threads == t, onClick = { threads = t }, label = { Text("$t 线程") }, enabled = !locked) }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(64,128).forEach { n -> FilterChip(selected = tokens == n, onClick = { tokens = n }, label = { Text("$n Token") }, enabled = !locked) }
+                    (if (machineReady) listOf(64,128,256) else listOf(64,128)).forEach { n -> FilterChip(selected = tokens == n, onClick = { tokens = n }, label = { Text("$n Token") }, enabled = !locked) }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilterChip(selected = !prefillLarge, onClick = { prefillLarge = false }, label = { Text("预填16/8") }, enabled = !locked)
@@ -202,24 +230,18 @@ import kotlinx.coroutines.withContext
             }
             LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                itemsIndexed(turns) { index, turn ->
-                    Card(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(10.dp)) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("我 · " + (index + 1), style = MaterialTheme.typography.labelMedium)
-                                TextButton(onClick = { experiment.cancel(); turns.removeAt(index) }, enabled = !locked) { Text("移除") }
-                            }
-                            Text(turn.question); HorizontalDivider(Modifier.padding(vertical = 4.dp)); LocalAnswer(turn.answer)
-                        }
+                turns.forEachIndexed { index, turn ->
+                    item(key = "user-$index") { UserBubble(turn.question) }
+                    item(key = "assistant-$index") {
+                        AssistantBubble(turn.answer,
+                            status = if (turn.truncated) "已达生成上限，未完整；不会作为正常完成历史参与下轮，建议提高上限重问。" else null,
+                            remove = if (locked) null else ({ experiment.cancel(); turns.removeAt(index) }))
                     }
                 }
-                if (activeQuestion.isNotEmpty()) item {
-                    Card(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(10.dp)) {
-                            Text(activeQuestion, fontWeight = FontWeight.Medium); HorizontalDivider(Modifier.padding(vertical = 4.dp))
-                            if (reply.isNotEmpty()) LocalAnswer(reply) else Text(if (busy) "生成中…" else "未完成")
-                            if (!busy) Text("未完成记录不保存", style = MaterialTheme.typography.labelSmall)
-                        }
+                if (activeQuestion.isNotEmpty()) {
+                    item(key = "active-user") { UserBubble(activeQuestion) }
+                    item(key = "active-assistant") {
+                        AssistantBubble(reply, status = if (busy) "生成中…" else "未完成，不保存此轮")
                     }
                 }
             }

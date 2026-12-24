@@ -36,6 +36,9 @@ def apk(path,aapt):
         assert z.testzip() is None
         names=z.namelist()
         assert any(n.startswith('classes') and n.endswith('.dex') for n in names)
+        dex=b''.join(z.read(n) for n in names if re.fullmatch(r'classes(?:[0-9]+)?\.dex',n))
+        assert all(mark in dex for mark in [b'--swa-full',b'prior_prompt_common',b'prior_prompt_tokens',b'UserBubble',b'AssistantBubble'])
+        print('PASS compiled DEX full-SWA guard, raw prefix receipts and separate bubble markers')
         assert all(n.startswith('lib/arm64-v8a/') for n in names if n.startswith('lib/') and n.endswith('.so'))
         assert not any(n.lower().endswith(('.gguf','.pte','.ptd','.safetensors')) for n in names)
         for name,digest,size in [('libllama_main.so',PTE,8835232),('libllama_gguf.so',GGUF,8163600)]:
@@ -46,7 +49,7 @@ def apk(path,aapt):
         machine=z.read('lib/arm64-v8a/libllama_machine.so')
         assert 1_000_000<len(machine)<25_000_000 and sha(machine)==receipt
         assert receipt==pathlib.Path('app/src/main/assets/gguf/MACHINE_SHA256').read_text().strip()
-        assert all(x in machine for x in [b'MOBILEMOE_MACHINE',b'MMOE_JSON',b'MOBILEMOE_DEFER_MMAP',b'dropped_pairs'])
+        assert all(x in machine for x in [b'MOBILEMOE_MACHINE',b'MMOE_JSON',b'MOBILEMOE_DEFER_MMAP',b'dropped_pairs',b'prior_prompt_common',b'prior_prompt_tokens'])
         elf(machine)
         assert z.read('assets/gguf/machine-cli.patch')==pathlib.Path('tools/ci/session/machine-cli.patch').read_bytes()
         assert b'd2462f8f7ac6d80070a587ffebf6cd73730f4280' in z.read('assets/gguf/MACHINE_SOURCE.txt')
@@ -54,8 +57,8 @@ def apk(path,aapt):
         for n in ['LICENSE-upstream','vendor-cpp-httplib-LICENSE','SOURCE.txt','NOTICE.txt','LICENSE-experimental.md','defer-mmap.patch']:
             assert 'assets/gguf/'+n in names,n
     badging=subprocess.check_output([aapt,'dump','badging',path],text=True)
-    assert "package: name='app.mobilemoe.chat.v2session'" in badging,badging[:2000]
-    assert "versionCode='1'" in badging and "versionName='2.1.0-session.1'" in badging
+    assert "package: name='app.mobilemoe.chat.v2session22'" in badging,badging[:2000]
+    assert "versionCode='1'" in badging and "versionName='2.2.0-session.1'" in badging
     assert "native-code: 'arm64-v8a'" in badging
     perms=subprocess.check_output([aapt,'dump','permissions',path],text=True)
     assert 'android.permission.INTERNET' not in perms and 'android.permission.RECORD_AUDIO' not in perms,perms

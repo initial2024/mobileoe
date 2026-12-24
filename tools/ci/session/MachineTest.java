@@ -18,7 +18,7 @@ public class MachineTest {
    check(a.cache==0&&a.prompt==22&&a.generated==2&&!a.truncated);check(t.alive());
    h.add(new HistoryCodec.Turn(question,"[Start thinking]\n私密思考\n[End thinking]\n你好"));
    MachineTransport.Result b=t.request(h,question,64,3000,(c,s)->{});
-   check(b.cache==18&&b.prompt==4&&b.answer.equals(a.answer));check(t.alive());
+   check(b.cache==18&&b.prompt==4&&b.answer.equals(a.answer));check(b.priorCommon==18&&b.priorTokens==22&&b.totalPrompt==22);check(t.alive());
    byte[] frame=MachineTransport.requestBytes(9,64,h,question);String text=new String(frame,StandardCharsets.UTF_8);
    check(!text.contains("私密思考"));check(text.contains("你好"));check(text.contains("\\\"quoted\\\""));
   }

@@ -9,7 +9,7 @@ for line in sys.stdin:
  assert r['messages'][-1]['content']=='中文 "quoted" \\'
  assert all(m['role']==('user' if j%2==0 else 'assistant') for j,m in enumerate(r['messages']))
  if i==2: assert r['messages'][1]['content']=='你好'
- emit(kind='plan',id=i,context=512,prompt_tokens=22,dropped_pairs=0)
+ emit(kind='plan',id=i,context=512,prompt_tokens=22,dropped_pairs=0,prior_prompt_common=0 if i==1 else 18,prior_prompt_tokens=0 if i==1 else 22)
  if mode=='sleep':time.sleep(30)
  if mode=='wrong':i+=1
  emit(kind='delta',id=i,channel='thinking',hex='e6809d')

@@ -65,6 +65,8 @@ public final class GgufExperiment {
     "-np","1","--no-warmup","--simple-io","--color","off","--temp","0","--no-context-shift","-c",Integer.toString(ctx),
     "-b",Integer.toString(profile.batch),"-ub",Integer.toString(profile.microbatch),"-t",Integer.toString(profile.threads),"-tb","4",
     "--reasoning",profile.thinking?"on":"off","-n",Integer.toString(profile.tokens)));
+   // Context <= actual SWA window (1024): preserve full KV to avoid needless early checkpoints.
+   if(ctx<=1024)cmd.add("--swa-full");
    ProcessBuilder pb=new ProcessBuilder(cmd);pb.directory(context.getFilesDir());
    Iterator<String> it=pb.environment().keySet().iterator();while(it.hasNext()){String k=it.next();if(k.startsWith("LLAMA_ARG_")||k.startsWith("MOBILEMOE_"))it.remove();}
    pb.environment().put("MOBILEMOE_DEFER_MMAP","1");pb.environment().put("MOBILEMOE_MACHINE","1");
@@ -114,7 +116,7 @@ public final class GgufExperiment {
     });
     if(cancel.get())throw new IOException("cancel");
     ok=true;result=String.format(Locale.ROOT,"预填 %.2f t/s · 生成 %.2f t/s · KV复用 %d token · RSS %.2f GiB",r.prefill,r.decode,r.cache,(double)owner.peak.get()/GIB)+
-       "\n原生预填="+r.prompt+" · 实际生成="+r.generated+" · 丢弃历史对="+r.dropped+(r.truncated?" · 达到生成限制":"");
+       "\n原生预填="+r.prompt+" · 前次原始提示共同前缀="+r.priorCommon+"/"+r.priorTokens+" · 本轮提示="+r.totalPrompt+" · 实际生成="+r.generated+" · 丢弃历史对="+r.dropped+(r.truncated?" · 达到生成限制":"");
    }catch(Exception e){if(owner!=null)owner.transport.close();if(cancel.get())result="已取消并释放会话";}
    finally{finish(l,ok,result);}
   },"gguf-machine-call").start();return true;
