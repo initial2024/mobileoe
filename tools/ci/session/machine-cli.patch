@@ -1,0 +1,243 @@
+--- a/tools/cli/cli.cpp
++++ b/tools/cli/cli.cpp
+@@ -16,6 +16,10 @@
+ #include <fstream>
+ #include <thread>
+ #include <signal.h>
++#include <functional>
++#include <iostream>
++#include <cstdlib>
++#include <cstring>
+ 
+ #if defined(_WIN32)
+ #define WIN32_LEAN_AND_MEAN
+@@ -77,7 +81,11 @@
+         verbose_prompt = params.verbose_prompt;
+     }
+ 
+-    std::string generate_completion(result_timings & out_timings) {
++    std::string generate_completion(result_timings & out_timings,
++            const std::function<void(const std::string &, bool)> & emit_delta = {},
++            bool * completed = nullptr, bool * truncated = nullptr) {
++        if (completed) *completed = false;
++        if (truncated) *truncated = false;
+         server_response_reader rd = ctx_server.get_response_reader();
+         auto chat_params = format_chat();
+         {
+@@ -118,14 +126,14 @@
+             rd.post_task({std::move(task)});
+         }
+ 
+-        if (verbose_prompt) {
++        if (verbose_prompt && !emit_delta) {
+             console::set_display(DISPLAY_TYPE_PROMPT);
+             console::log("%s\n\n", chat_params.prompt.c_str());
+             console::set_display(DISPLAY_TYPE_RESET);
+         }
+ 
+         // wait for first result
+-        console::spinner::start();
++        if (!emit_delta) console::spinner::start();
+         server_task_result_ptr result = rd.next(should_stop);
+ 
+         while (true) {
+@@ -135,7 +143,7 @@
+                 // skip, do not stop the spinner
+                 result = rd.next(should_stop);
+             } else {
+-                console::spinner::stop();
++                if (!emit_delta) console::spinner::stop();
+                 break;
+             }
+         }
+@@ -148,6 +156,7 @@
+                 break;
+             }
+             if (result->is_error()) {
++                if (emit_delta) return curr_content; // never print private server errors in machine mode
+                 json err_data = result->to_json();
+                 if (err_data.contains("message")) {
+                     console::error("Error: %s\n", err_data["message"].get<std::string>().c_str());
+@@ -160,6 +169,14 @@
+             if (res_partial) {
+                 out_timings = std::move(res_partial->timings);
+                 for (const auto & diff : res_partial->oaicompat_msg_diffs) {
++                    if (emit_delta) {
++                        if (!diff.reasoning_content_delta.empty()) emit_delta(diff.reasoning_content_delta, true);
++                        if (!diff.content_delta.empty()) {
++                            curr_content += diff.content_delta;
++                            emit_delta(diff.content_delta, false);
++                        }
++                        continue;
++                    }
+                     if (!diff.content_delta.empty()) {
+                         if (is_thinking) {
+                             console::log("\n[End thinking]\n\n");
+@@ -184,6 +201,8 @@
+             auto res_final = dynamic_cast<server_task_result_cmpl_final *>(result.get());
+             if (res_final) {
+                 out_timings = std::move(res_final->timings);
++                if (completed) *completed = res_final->stop != STOP_TYPE_NONE;
++                if (truncated) *truncated = res_final->truncated || res_final->stop == STOP_TYPE_LIMIT;
+                 break;
+             }
+             result = rd.next(should_stop);
+@@ -352,6 +371,118 @@
+     return matches;
+ }
+ 
++
++// Offline app machine protocol. Full retained history supplied per request; native server owns KV.
++// stdout records are prefixed; content bytes hex-encoded so split UTF-8 never corrupts JSON.
++static void mobilemoe_emit(const json & value) {
++    const std::string line = value.dump();
++    fprintf(stdout, "MMOE_JSON %s\n", line.c_str());
++    fflush(stdout);
++}
++static std::string mobilemoe_hex(const std::string & in) {
++    static const char digits[] = "0123456789abcdef";
++    std::string out; out.reserve(in.size()*2);
++    for (unsigned char c : in) { out.push_back(digits[c >> 4]); out.push_back(digits[c & 15]); }
++    return out;
++}
++static int mobilemoe_read_line(std::string & line) {
++    line.clear();
++    for (;;) {
++        const int ch = std::cin.get();
++        if (ch == EOF) return line.empty() ? 0 : -1;
++        if (ch == '\n') return 1;
++        if (line.size() >= 65536) return -1;
++        line.push_back(static_cast<char>(ch));
++    }
++}
++static bool mobilemoe_messages_valid(const json & m) {
++    if (!m.is_array() || m.empty() || m.size() > 65 || m.size() % 2 == 0) return false;
++    for (size_t i = 0; i < m.size(); ++i) {
++        const auto & a = m[i];
++        if (!a.is_object() || a.size() != 2 || !a.contains("role") || !a.contains("content") ||
++                !a["role"].is_string() || !a["content"].is_string()) return false;
++        if (a["role"].get<std::string>() != (i%2 == 0 ? "user" : "assistant")) return false;
++        const auto & content = a["content"].get_ref<const std::string &>();
++        if (content.empty() || content.size() > 16384 || content.find('\0') != std::string::npos) return false;
++    }
++    return true;
++}
++static bool mobilemoe_plan(json & messages, size_t ctx, size_t reserve,
++        const std::function<size_t()> & count, size_t & prompt_tokens, size_t & dropped) {
++    dropped = 0;
++    if (ctx < reserve || !mobilemoe_messages_valid(messages)) return false;
++    for (;;) {
++        prompt_tokens = count();
++        if (prompt_tokens <= ctx - reserve) return true;
++        if (messages.size() < 3) return false;
++        messages.erase(messages.begin(), messages.begin()+2);
++        dropped++;
++    }
++}
++static int mobilemoe_machine_loop(cli_context & cli, const common_params & params) {
++    const auto meta = cli.ctx_server.get_meta();
++    if (meta.has_mtmd || !params.simple_io || params.n_parallel != 1 || params.ctx_shift ||
++            (meta.slot_n_ctx != 512 && meta.slot_n_ctx != 1024 && meta.slot_n_ctx != 2048)) {
++        mobilemoe_emit({{"kind","fatal"},{"code","unsupported_configuration"}});
++        return 1;
++    }
++    mobilemoe_emit({{"kind","ready"},{"context",meta.slot_n_ctx}});
++    cli.defaults.cache_prompt = true;
++    int64_t last_id = 0;
++    std::string line;
++    for (;;) {
++        const int read = mobilemoe_read_line(line);
++        if (!read) return 0;
++        if (read < 0) { mobilemoe_emit({{"kind","fatal"},{"code","invalid_frame"}}); return 1; }
++        if (g_is_interrupted.load()) return 130;
++        int64_t id = 0;
++        try {
++            const json req = json::parse(line);
++            if (!req.is_object() || !req.contains("id") || !req["id"].is_number_integer() ||
++                    !req.contains("max_tokens") || !req["max_tokens"].is_number_integer() ||
++                    !req.contains("messages") || req.size() != 3) throw std::invalid_argument("request");
++            id = req["id"].get<int64_t>();
++            const int max_tokens = req["max_tokens"].get<int>();
++            if (id <= last_id || (max_tokens != 64 && max_tokens != 128 && max_tokens != 256) ||
++                    !mobilemoe_messages_valid(req["messages"])) throw std::invalid_argument("request");
++            last_id = id;
++            cli.messages = req["messages"];
++            size_t dropped = 0, prompt_tokens = 0;
++            const auto * vocab = llama_model_get_vocab(llama_get_model(cli.ctx_server.get_llama_context()));
++            auto count = [&]() {
++                const auto formatted = cli.format_chat();
++                // Exact same tokenizer path and special-token settings as server_context::tokenize_cli_input.
++                auto tokens = tokenize_input_prompts(vocab, nullptr, json(formatted.prompt), true, true);
++                if (tokens.size() != 1) throw std::runtime_error("unexpected prompt");
++                return tokens[0].get_tokens().size();
++            };
++            if (!mobilemoe_plan(cli.messages, static_cast<size_t>(meta.slot_n_ctx), static_cast<size_t>(max_tokens)+2, count, prompt_tokens, dropped)) {
++                mobilemoe_emit({{"kind","error"},{"id",id},{"code","context_full"},{"prompt_tokens",prompt_tokens}});
++                continue;
++            }
++            cli.defaults.n_predict = max_tokens;
++            cli.defaults.sampling.reasoning_budget_tokens = params.enable_reasoning == 1 ? max_tokens/2 : 0;
++            mobilemoe_emit({{"kind","plan"},{"id",id},{"context",meta.slot_n_ctx},{"prompt_tokens",prompt_tokens},{"dropped_pairs",dropped}});
++            result_timings timings{};
++            bool completed = false, truncated = false;
++            const std::string answer = cli.generate_completion(timings, [&](const std::string & bytes, bool thought) {
++                mobilemoe_emit({{"kind","delta"},{"id",id},{"channel",thought ? "thinking" : "answer"},{"hex",mobilemoe_hex(bytes)}});
++            }, &completed, &truncated);
++            if (!completed || answer.empty()) {
++                mobilemoe_emit({{"kind","error"},{"id",id},{"code","incomplete"}});
++                return 1; // cancel/release this worker; never silently reuse failed KV
++            }
++            mobilemoe_emit({{"kind","done"},{"id",id},{"truncated",truncated},
++                {"prompt_n",timings.prompt_n},{"cache_n",timings.cache_n},{"generated_n",timings.predicted_n},
++                {"prefill_tps",timings.prompt_per_second},{"decode_tps",timings.predicted_per_second},
++                {"draft_n",timings.draft_n},{"draft_accepted",timings.draft_n_accepted}});
++        } catch (const std::exception &) {
++            mobilemoe_emit({{"kind","fatal"},{"id",id},{"code","invalid_or_failed_request"}});
++            return 1;
++        }
++    }
++}
++
+ static constexpr size_t FILE_GLOB_MAX_RESULTS = 100;
+ 
+ // satisfies -Wmissing-declarations
+@@ -401,23 +532,34 @@
+     SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
+ #endif
+ 
+-    console::log("\nLoading model... "); // followed by loading animation
+-    console::spinner::start();
++    const char * machine = std::getenv("MOBILEMOE_MACHINE");
++    const bool machine_mode = machine && std::strcmp(machine, "1") == 0;
++    if (!machine_mode) {
++        console::log("\nLoading model... ");
++        console::spinner::start();
++    }
+     if (!ctx_cli.ctx_server.load_model(params)) {
+-        console::spinner::stop();
++        if (!machine_mode) console::spinner::stop();
+         console::error("\nFailed to load the model\n");
+         return 1;
+     }
+ 
+     ctx_cli.defaults.sampling = params.sampling;
+ 
+-    console::spinner::stop();
+-    console::log("\n");
++    if (!machine_mode) { console::spinner::stop(); console::log("\n"); }
+ 
+     std::thread inference_thread([&ctx_cli]() {
+         ctx_cli.ctx_server.start_loop();
+     });
+ 
++    if (machine_mode) {
++        int status = 1;
++        try { status = mobilemoe_machine_loop(ctx_cli, params); } catch (...) { }
++        ctx_cli.ctx_server.terminate();
++        inference_thread.join();
++        return status;
++    }
++
+     auto inf = ctx_cli.ctx_server.get_meta();
+     std::string modalities = "text";
+     if (inf.has_inp_image) {

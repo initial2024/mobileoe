@@ -1,2 +1,4 @@
 MobileMoEChat V2 isolated GGUF experiment. Independent new GGUF Java/UI code: personal research, PolyForm Noncommercial 1.0.0, only insofar as project owner has right to license. No modification of original MobileMoEChat, ExecuTorch, Android dependencies or model licenses.
 Bundled llama.cpp runner pinned b9590/d2462f8f7ac6d80070a587ffebf6cd73730f4280, opt-in defer-mmap patch from build 0af216d152d4db0bd3427e502fb316140e1f8eab. MIT notices supplied. No model weights embedded.
+
+Persistent CPU worker: same pinned b9590 and defer patch; additional machine-cli.patch, no new model/license dependency. Test package separate from old APK.

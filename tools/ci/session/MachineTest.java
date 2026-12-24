@@ -1,0 +1,46 @@
+package app.mobilemoe.chat.gguf;
+import java.util.*;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+public class MachineTest {
+ static int count;
+ static void check(boolean b){if(!b)throw new AssertionError("assert "+count);count++;}
+ static void reject(Throwing f)throws Exception{try{f.run();throw new AssertionError("expected rejection");}catch(IOException expected){count++;}}
+ interface Throwing{void run()throws Exception;}
+ static Process process(String mode)throws IOException{return new ProcessBuilder("python3","fixture.py",mode).start();}
+ public static void main(String[] args)throws Exception{
+  String question="中文 \"quoted\" \\";
+  List<HistoryCodec.Turn> h=new ArrayList<>();
+  try(MachineTransport t=new MachineTransport(process("ok"),512,()->{},3000)){
+   StringBuilder answer=new StringBuilder(),thinking=new StringBuilder();
+   MachineTransport.Result a=t.request(h,question,64,3000,(c,s)->{if(c.equals("answer"))answer.append(s);else thinking.append(s);});
+   check(a.answer.equals("你好"));check(a.thinking.equals("思"));check(answer.toString().equals(a.answer));check(thinking.toString().equals(a.thinking));
+   check(a.cache==0&&a.prompt==22&&a.generated==2&&!a.truncated);check(t.alive());
+   h.add(new HistoryCodec.Turn(question,"[Start thinking]\n私密思考\n[End thinking]\n你好"));
+   MachineTransport.Result b=t.request(h,question,64,3000,(c,s)->{});
+   check(b.cache==18&&b.prompt==4&&b.answer.equals(a.answer));check(t.alive());
+   byte[] frame=MachineTransport.requestBytes(9,64,h,question);String text=new String(frame,StandardCharsets.UTF_8);
+   check(!text.contains("私密思考"));check(text.contains("你好"));check(text.contains("\\\"quoted\\\""));
+  }
+  for(String mode:Arrays.asList("wrong","invalid")){
+   try(MachineTransport t=new MachineTransport(process(mode),512,()->{},3000)){
+    reject(()->t.request(Collections.emptyList(),question,64,3000,(c,s)->{}));
+    check(!t.alive());check(t.awaitStopped(3000));
+   }
+  }
+  try(MachineTransport t=new MachineTransport(process("sleep"),512,()->{},3000)){
+   reject(()->t.request(Collections.emptyList(),question,64,250,(c,s)->{}));check(t.awaitStopped(3000));
+  }
+  final java.util.concurrent.atomic.AtomicBoolean stop=new java.util.concurrent.atomic.AtomicBoolean();
+  try(MachineTransport t=new MachineTransport(process("sleep"),512,()->{if(stop.get())throw new IOException("thermal test");},3000)){
+   stop.set(true);reject(()->t.request(Collections.emptyList(),question,64,3000,(c,s)->{}));check(t.awaitStopped(3000));
+  }
+  reject(()->MachineTransport.parse("{\"id\":1,\"id\":2}"));
+  reject(()->MachineTransport.parse("{\"id\":1,}"));
+  reject(()->MachineTransport.parse("{\"id\":NaN}"));
+  reject(()->MachineTransport.requestBytes(1,64,Collections.emptyList(),"\ud800"));
+  for(int i=0;i<65;i++)h.add(new HistoryCodec.Turn("x".repeat(8192),"y".repeat(8192)));
+  check(MachineTransport.requestBytes(1,64,h,question).length<=65536);
+  System.out.println("PASS "+count+" assertions; actual child process pipe; synthetic worker only");
+ }
+}

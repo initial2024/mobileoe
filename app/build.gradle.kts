@@ -12,7 +12,7 @@ android {
     // Release is unsigned and signed by an isolated temporary key in the guarded workflow.
 
     defaultConfig {
-        applicationId = "app.mobilemoe.chat.v2experiment"
+        applicationId = "app.mobilemoe.chat.v2session"
         minSdk = 26            // the bundled llama_main was built against API 26+
         targetSdk = 34
         versionCode = providers.gradleProperty("moe.versionCode").orNull?.toInt() ?: 1
@@ -49,6 +49,7 @@ android {
             // The binary is already stripped; do not let AGP touch it.
             keepDebugSymbols += "**/libllama_main.so"
             keepDebugSymbols += "**/libllama_gguf.so"
+            keepDebugSymbols += "**/libllama_machine.so"
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"

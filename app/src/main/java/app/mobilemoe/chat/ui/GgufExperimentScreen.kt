@@ -1,36 +1,83 @@
 package app.mobilemoe.chat.ui
-
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import app.mobilemoe.chat.gguf.GgufExperiment
-import app.mobilemoe.chat.gguf.GgufCore
+import app.mobilemoe.chat.gguf.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+@Composable private fun LocalAnswer(text: String) {
+    val thought = remember(text) { RunProfile.splitThought(text) }
+    var expanded by remember { mutableStateOf(false) }
+    if (thought.thinking) {
+        TextButton(onClick = { expanded = !expanded }) {
+            Text(if (expanded) "收起思考" else if (thought.ended) "查看思考" else "思考中…")
+        }
+        if (expanded) Text(thought.thought, style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    if (thought.answer.isNotEmpty()) {
+        val rendered = remember(thought.answer) {
+            buildAnnotatedString {
+                for (run in MarkdownRuns.parse(thought.answer)) when (run.style) {
+                    MarkdownRuns.Style.BOLD -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(run.text) }
+                    MarkdownRuns.Style.CODE -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(run.text) }
+                    else -> append(run.text)
+                }
+            }
+        }
+        SelectionContainer { Text(rendered, style = MaterialTheme.typography.bodyMedium) }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun GgufExperimentScreen(onBack: () -> Unit) {
+@Composable fun GgufExperimentScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val experiment = remember(context) { GgufExperiment(context.applicationContext) }
+    val store = remember(context) { HistoryStore(context.applicationContext) }
+    val turns = remember { mutableStateListOf<HistoryCodec.Turn>() }
+    val scope = rememberCoroutineScope()
+    val list = rememberLazyListState()
+    val machineReady = remember(experiment) { experiment.machineAvailable() }
+    var ctx by remember { mutableStateOf(512) }
     var ready by remember { mutableStateOf(experiment.ready()) }
     var busy by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("仅本机 · 26B MoE 单轮实验") }
+    var storageBusy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("就绪") }
+    var details by remember { mutableStateOf(false) }
     var progressBytes by remember { mutableStateOf(0L) }
     var prompt by remember { mutableStateOf("") }
+    var activeQuestion by remember { mutableStateOf("") }
     var reply by remember { mutableStateOf("") }
-    var threads by remember { mutableStateOf(4) }
+    var threads by remember { mutableStateOf(6) }
     var tokens by remember { mutableStateOf(64) }
+    var thinking by remember { mutableStateOf(false) }
+    var prefillLarge by remember { mutableStateOf(false) }
+    var options by remember { mutableStateOf(false) }
+    var menu by remember { mutableStateOf(false) }
+    var confirm by remember { mutableStateOf<String?>(null) }
     var disposed by remember { mutableStateOf(false) }
+    val locked = busy || storageBusy
     val listener = remember(experiment) {
         object : GgufExperiment.Listener {
             override fun state(text: String) { if (!disposed) status = text }
@@ -38,78 +85,163 @@ fun GgufExperimentScreen(onBack: () -> Unit) {
             override fun delta(text: String) { if (!disposed) reply += text }
             override fun done(ok: Boolean, text: String) {
                 if (!disposed) {
-                    busy = false
-                    ready = experiment.ready()
-                    status = (if (ok) "完成：" else "未完成：") + text
+                    busy = false; ready = experiment.ready()
+                    status = (if (ok) "结束：" else "未完成：") + text
+                    if (ok && activeQuestion.isNotEmpty() && reply.isNotEmpty()) {
+                        if (turns.size >= HistoryCodec.MAX_TURNS) { status = "本次记录已满，请保存或移除记录"; return }
+                        turns.add(HistoryCodec.Turn(activeQuestion, reply))
+                        activeQuestion = ""; reply = ""
+                    }
                 }
             }
         }
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null && !busy) {
-            progressBytes = 0
-            busy = experiment.importModel(uri, listener)
-            if (!busy) status = "有其他任务正在进行"
+        if (uri != null && !locked) {
+            progressBytes = 0; busy = experiment.importModel(uri, listener)
+            if (!busy) status = "其他任务正在运行"
         }
     }
     val owner = LocalLifecycleOwner.current
     DisposableEffect(owner, experiment) {
         disposed = false
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) experiment.cancel()
-        }
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) experiment.cancel() }
         owner.lifecycle.addObserver(observer)
-        onDispose {
-            disposed = true
-            owner.lifecycle.removeObserver(observer)
-            experiment.cancel()
-        }
+        onDispose { disposed = true; owner.lifecycle.removeObserver(observer); experiment.cancel() }
     }
     val back = { experiment.cancel(); onBack() }
     BackHandler { back() }
+    fun action(name: String) {
+        if (locked) return
+        confirm = null
+        if (name == "clear") { experiment.cancel(); turns.clear(); activeQuestion = ""; reply = ""; status = "已清空本次记录（不删除已保存文件）"; return }
+        val snapshot = turns.toList(); storageBusy = true
+        scope.launch {
+            try {
+                when (name) {
+                    "save" -> { withContext(Dispatchers.IO) { store.save(snapshot) }; status = "已保存到本机（含可见思考）" }
+                    "load" -> { experiment.cancel(); val saved = withContext(Dispatchers.IO) { store.load() }; turns.clear(); turns.addAll(saved); activeQuestion = ""; reply = ""; status = "已打开本机记录" }
+                    "delete" -> { withContext(Dispatchers.IO) { store.delete() }; status = "已删除保存文件（本次记录保留）" }
+                }
+            } catch (_: Exception) { status = "本地记录操作失败，未确认写入" }
+            finally { storageBusy = false }
+        }
+    }
+    if (confirm != null) {
+        val task = confirm!!
+        AlertDialog(onDismissRequest = { confirm = null }, title = { Text(when (task) {
+            "save" -> "保存本次记录？"; "load" -> "打开已保存记录？"; "delete" -> "删除已保存文件？"; else -> "清空本次记录？"
+        }) }, text = { Text(when (task) {
+            "save" -> "将替换之前保存的本机记录，包括可见思考；不会上传。"
+            "load" -> if (machineReady) "会替换本机显示记录；下轮仅提交保留历史，由原生分词控制，不恢复旧KV。" else "会替换当前显示的记录，不加载模型KV。"
+            "delete" -> "永久删除已保存文件，不删除模型。"
+            else -> "只清空本次显示记录，已保存文件保留。"
+        }) }, confirmButton = { TextButton(onClick = { action(task) }) { Text("确认") } },
+            dismissButton = { TextButton(onClick = { confirm = null }) { Text("取消") } })
+    }
+    LaunchedEffect(turns.size, activeQuestion) {
+        val count = turns.size + if (activeQuestion.isNotEmpty()) 1 else 0
+        if (count > 0) list.scrollToItem(count - 1)
+    }
     Scaffold(topBar = {
-        TopAppBar(title = { Text("GGUF · 本地实验") },
-            navigationIcon = { TextButton(onClick = back) { Text("返回") } })
+        TopAppBar(title = { Text("MobileMoE · 26B") },
+            navigationIcon = { TextButton(onClick = back) { Text("返回") } },
+            actions = {
+                Box {
+                    TextButton(onClick = { menu = true }, enabled = !locked) { Text("记录") }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        listOf("保存本机" to "save", "打开本机" to "load", "删除已保存" to "delete", "清空本次" to "clear").forEach { (label,act) ->
+                            DropdownMenuItem(text = { Text(label) }, onClick = { menu = false; confirm = act })
+                        }
+                    }
+                }
+                TextButton(onClick = { options = !options }, enabled = !locked) { Text("参数") }
+            })
     }) { padding ->
-        Column(Modifier.padding(padding).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Gemma 4 26B-A4B IT · IQ2_XXS", style = MaterialTheme.typography.titleMedium)
-            Text("实验版仅支持已验证的固定权重。选择设备上的原 GGUF 文件，复制到本应用私有目录并校验；不会重新下载或删除原文件。导入约9.30GB，需另保留5GiB。")
-            Button(onClick = {
-                if (experiment.hasLocalFile()) { progressBytes = 0; busy = experiment.verifyExisting(listener) }
-                else picker.launch(arrayOf("application/octet-stream", "*/*"))
-            },
-                enabled = !busy && !ready, modifier = Modifier.fillMaxWidth()) {
-                Text(if (ready) "模型已校验" else if (experiment.hasLocalFile()) "重新校验已有模型" else "选择本地 GGUF")
+        Column(Modifier.padding(padding).fillMaxSize().padding(horizontal = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            ElevatedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(if (ready) "Gemma 4 · 已校验" else "Gemma 4 · 待导入", fontWeight = FontWeight.SemiBold)
+                        Text("CPU · " + threads + "T · " + ctx + "ctx", style = MaterialTheme.typography.labelSmall)
+                    }
+                    Text(status.substringBefore('\n'), style = MaterialTheme.typography.bodySmall)
+                    if (status.contains('\n')) {
+                        TextButton(onClick = { details = !details }) { Text(if (details) "收起性能数据" else "性能数据") }
+                        if (details) Text(status.substringAfter('\n'), style = MaterialTheme.typography.labelSmall)
+                    }
+                }
             }
-            if (progressBytes > 0L && !ready) Text("已读取 " + (progressBytes / 1024 / 1024) + " / " +
-                (GgufCore.MODEL_BYTES / 1024 / 1024) + " MiB")
-            Text(status)
-            Text("线程与输出上限")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(selected = threads == 4, onClick = { threads = 4 }, label = { Text("4线程") }, enabled = !busy)
-                FilterChip(selected = threads == 6, onClick = { threads = 6 }, label = { Text("6线程") }, enabled = !busy)
+            if (!ready) {
+                Text("选择本机固定 GGUF；导入需约9.30GB并保留5GiB。")
+                Button(onClick = {
+                    if (experiment.hasLocalFile()) { progressBytes = 0; busy = experiment.verifyExisting(listener) }
+                    else picker.launch(arrayOf("application/octet-stream", "*/*"))
+                }, enabled = !locked, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (experiment.hasLocalFile()) "重新校验" else "导入 GGUF")
+                }
+                if (progressBytes > 0L) Text((progressBytes / 1024 / 1024).toString() + " / " +
+                    (GgufCore.MODEL_BYTES / 1024 / 1024) + " MiB")
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(selected = tokens == 64, onClick = { tokens = 64 }, label = { Text("64 Token") }, enabled = !busy)
-                FilterChip(selected = tokens == 128, onClick = { tokens = 128 }, label = { Text("128 Token") }, enabled = !busy)
+            if (options) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(4,6,8).forEach { t -> FilterChip(selected = threads == t, onClick = { threads = t }, label = { Text("$t 线程") }, enabled = !locked) }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(64,128).forEach { n -> FilterChip(selected = tokens == n, onClick = { tokens = n }, label = { Text("$n Token") }, enabled = !locked) }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(selected = !prefillLarge, onClick = { prefillLarge = false }, label = { Text("预填16/8") }, enabled = !locked)
+                    FilterChip(selected = prefillLarge, onClick = { prefillLarge = true }, label = { Text("预填32/16") }, enabled = !locked)
+                }
+                if (machineReady) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(512,1024,2048).forEach { c -> FilterChip(selected = ctx == c, onClick = { experiment.cancel(); ctx = c }, label = { Text("$c 上下文") }, enabled = !locked) }
+                }
+                Text(if (machineReady) "上下文由原生分词计数；未通过资源门禁自动停止。" else "单轮512ctx；8线程和较大预填不保证更快。", style = MaterialTheme.typography.labelSmall)
             }
-            Text("固定512上下文 · 快速回答 · CPU · 无联网。暂不保存对话、不保留KV；每次发送为独立单轮。")
-            OutlinedTextField(value = prompt, onValueChange = { prompt = it }, enabled = !busy,
-                modifier = Modifier.fillMaxWidth(), label = { Text("单段问题（最多256 UTF-8字节）") }, singleLine = true)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(enabled = ready && !busy && prompt.isNotBlank(), onClick = {
-                    reply = ""
-                    busy = experiment.generate(prompt, threads, tokens, listener)
-                    if (busy) status = "准备生成"
+            LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                itemsIndexed(turns) { index, turn ->
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(10.dp)) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("我 · " + (index + 1), style = MaterialTheme.typography.labelMedium)
+                                TextButton(onClick = { experiment.cancel(); turns.removeAt(index) }, enabled = !locked) { Text("移除") }
+                            }
+                            Text(turn.question); HorizontalDivider(Modifier.padding(vertical = 4.dp)); LocalAnswer(turn.answer)
+                        }
+                    }
+                }
+                if (activeQuestion.isNotEmpty()) item {
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(10.dp)) {
+                            Text(activeQuestion, fontWeight = FontWeight.Medium); HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                            if (reply.isNotEmpty()) LocalAnswer(reply) else Text(if (busy) "生成中…" else "未完成")
+                            if (!busy) Text("未完成记录不保存", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(selected = !thinking, onClick = { thinking = false }, label = { Text("快速") }, enabled = !locked)
+                FilterChip(selected = thinking, onClick = { thinking = true }, label = { Text("思考 " + tokens/2 + "预算") }, enabled = !locked)
+                Text(if (machineReady) "本地多轮" else "单轮", modifier = Modifier.padding(top = 12.dp), style = MaterialTheme.typography.labelSmall)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(value = prompt, onValueChange = { prompt = it }, enabled = !locked,
+                    modifier = Modifier.weight(1f), label = { Text("输入问题") }, singleLine = true)
+                if (busy) OutlinedButton(onClick = { experiment.cancel(); status = "停止中…" }) { Text("停止") }
+                else Button(enabled = ready && !storageBusy && turns.size < HistoryCodec.MAX_TURNS && prompt.isNotBlank(), onClick = {
+                    activeQuestion = prompt; reply = ""
+                    val profile = RunProfile(threads, tokens, thinking, prefillLarge)
+                    busy = if (machineReady) experiment.generateSession(prompt, profile, ctx, turns.toList(), listener)
+                        else experiment.generate(prompt, profile, listener)
+                    if (busy) { status = "准备生成"; prompt = "" }
                 }) { Text("发送") }
-                OutlinedButton(enabled = busy, onClick = { experiment.cancel(); status = "正在停止…" }) { Text("停止") }
             }
-            if (reply.isNotEmpty()) {
-                Text("本地回复（未显示完成前为部分输出）", style = MaterialTheme.typography.titleSmall)
-                Text(reply)
-            }
-            Text("压力过高、热状态异常或无法读取内存时自动停止；退到后台或离开页面将取消。")
+            Text(if (turns.size >= HistoryCodec.MAX_TURNS) "本次64轮已满，请保存/移除/清空。" else if (machineReady) "默认不落盘；本地最近历史参与推理，离开/停止/空闲2分钟释放。" else "默认不落盘；独立单轮，不注入历史，离开自动取消。", style = MaterialTheme.typography.labelSmall)
+            Spacer(Modifier.height(4.dp))
         }
     }
 }

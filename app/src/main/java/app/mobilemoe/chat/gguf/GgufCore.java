@@ -79,6 +79,8 @@ public final class GgufCore {
    if(!m.find())throw new IOException("CLI completion footer missing");
    String timing="Prompt "+m.group(1)+" t/s · Generation "+m.group(2)+" t/s";
    emit(buffer.substring(0,m.start()));buffer.setLength(0);
+   RunProfile.Thought thought=RunProfile.splitThought(observed.toString());
+   if(thought.thinking&&(!thought.ended||thought.answer.isEmpty()))throw new IOException("thinking without final answer");
    if(emitted==0||observed.toString().startsWith("Error: ")||observed.indexOf("\nError: ")>=0)throw new IOException("empty or CLI error reply");
    return timing;
   }

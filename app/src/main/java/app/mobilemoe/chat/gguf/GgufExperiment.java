@@ -20,6 +20,106 @@ public final class GgufExperiment {
  private final Handler main=new Handler(Looper.getMainLooper());
  private final AtomicBoolean busy=new AtomicBoolean(false),cancel=new AtomicBoolean(false);
  private volatile Process process;private volatile InputStream importing;
+ private final Object machineLock=new Object();
+ private volatile MachineOwner machine;
+ private static final class MachineOwner {
+  final Process child;final EngineLease lease;final MachineTransport transport;final String profile;
+  final java.util.concurrent.atomic.AtomicLong peak;
+  MachineOwner(Process p,EngineLease l,MachineTransport t,String key,java.util.concurrent.atomic.AtomicLong peak){child=p;lease=l;transport=t;profile=key;this.peak=peak;}
+ }
+ private File machineBinary(){return new File(context.getApplicationInfo().nativeLibraryDir,"libllama_machine.so");}
+ private String machineDigest() throws IOException {
+  try(BufferedReader in=new BufferedReader(new InputStreamReader(context.getAssets().open("gguf/MACHINE_SHA256"),StandardCharsets.US_ASCII))){
+   String value=in.readLine();if(value==null||!value.matches("[0-9a-f]{64}")||in.readLine()!=null)throw new IOException("machine digest receipt");return value;
+  }
+ }
+ /** No user-facing multi-turn option unless a separate worker and its build receipt were packaged. */
+ public boolean machineAvailable(){
+  try{return machineBinary().isFile()&&machineBinary().canExecute()&&machineDigest().length()==64;}catch(IOException e){return false;}
+ }
+ private void stopMachine(){
+  MachineOwner old=machine;
+  if(old!=null)old.transport.close();
+ }
+ private void reapMachine(final MachineOwner owner){
+  new Thread(()->{
+   try{owner.child.waitFor();}catch(InterruptedException e){Thread.currentThread().interrupt();return;}
+   owner.transport.close();
+   synchronized(machineLock){if(machine==owner)machine=null;if(process==owner.child)process=null;owner.lease.close();}
+  },"gguf-session-reaper").start();
+ }
+ private boolean verifiedMachine()throws Exception{
+  if(!machineAvailable())return false;
+  java.security.MessageDigest d=java.security.MessageDigest.getInstance("SHA-256");
+  try(InputStream in=new FileInputStream(machineBinary())){byte[] buf=new byte[65536];int n;while((n=in.read(buf))>0)d.update(buf,0,n);}
+  return GgufCore.hex(d.digest()).equals(machineDigest());
+ }
+ private MachineOwner createMachine(RunProfile profile,int ctx,String key)throws Exception{
+  if(Build.VERSION.SDK_INT<34||available()<4*GIB||!cool()||!ready()||!verifiedMachine())throw new IOException("machine launch gate");
+  EngineLease lease=EngineLease.tryAcquire();if(lease==null)throw new IOException("engine busy");
+  Process p=null;boolean handed=false;
+  try{
+   long cap=Math.min(HARD,available()-RESERVE);if(cap<=0||!cool()||cancel.get())throw new IOException("machine launch gate");
+   List<String> cmd=new ArrayList<>(Arrays.asList("/system/bin/sh","-c","printf 'MMOE_PID %s\\n' \"$$\"; exec \"$@\"","mm-bridge",
+    machineBinary().getAbsolutePath(),"-m",model().getAbsolutePath(),"--mmap","--no-direct-io","--no-repack","--device","none","-ngl","0","--fit","off",
+    "-np","1","--no-warmup","--simple-io","--color","off","--temp","0","--no-context-shift","-c",Integer.toString(ctx),
+    "-b",Integer.toString(profile.batch),"-ub",Integer.toString(profile.microbatch),"-t",Integer.toString(profile.threads),"-tb","4",
+    "--reasoning",profile.thinking?"on":"off","-n",Integer.toString(profile.tokens)));
+   ProcessBuilder pb=new ProcessBuilder(cmd);pb.directory(context.getFilesDir());
+   Iterator<String> it=pb.environment().keySet().iterator();while(it.hasNext()){String k=it.next();if(k.startsWith("LLAMA_ARG_")||k.startsWith("MOBILEMOE_"))it.remove();}
+   pb.environment().put("MOBILEMOE_DEFER_MMAP","1");pb.environment().put("MOBILEMOE_MACHINE","1");
+   p=pb.start();process=p;final Process child=p;
+   FutureTask<String> fr=new FutureTask<>(()->readPid(child.getInputStream()));new Thread(fr,"mm-machine-pid").start();
+   String pid=fr.get(2,TimeUnit.SECONDS);ProcCounters first=procSample(pid);
+   File status=new File("/proc/"+pid+"/status"),self=new File("/proc/self/status");
+   java.util.concurrent.atomic.AtomicLong peak=new java.util.concurrent.atomic.AtomicLong();
+   MachineTransport.Guard guard=()->{
+    if(cancel.get()||available()<RESERVE||!cool()||!child.isAlive())throw new IOException("device resource");
+    if(first.start!=procSample(pid).start)throw new IOException("pid changed");
+    long rss=Math.max(field(status,"VmRSS"),field(status,"VmHWM"))+field(self,"VmRSS");
+    peak.accumulateAndGet(rss,Math::max);
+    if(rss>HARD||field(status,"RssAnon")+field(status,"RssShmem")>cap)throw new IOException("memory cap");
+   };
+   MachineTransport t=new MachineTransport(child,ctx,guard,180000);
+   MachineOwner owner=new MachineOwner(child,lease,t,key,peak);
+   synchronized(machineLock){machine=owner;}reapMachine(owner);handed=true;return owner;
+  }finally{
+   if(!handed){if(p!=null){p.destroyForcibly();try{if(!p.waitFor(5,TimeUnit.SECONDS)){final Process unreaped=p;new Thread(()->{try{unreaped.waitFor();lease.close();}catch(InterruptedException e){Thread.currentThread().interrupt();}},"mm-machine-failed-reaper").start();throw new IOException("stop unconfirmed");}}catch(InterruptedException e){Thread.currentThread().interrupt();throw new IOException("stop unconfirmed",e);} }process=null;lease.close();}
+  }
+ }
+ public boolean generateSession(String input,RunProfile profile,int ctx,List<HistoryCodec.Turn> history,Listener l){
+  if(profile==null||history==null||l==null||!machineAvailable()||(ctx!=512&&ctx!=1024&&ctx!=2048))return false;
+  try{MachineTransport.requestBytes(1,profile.tokens,history,input);}catch(IOException e){main.post(()->l.done(false,"问题为空或UTF-8输入超过16KiB"));return false;}
+  if(!begin())return false;
+  final List<HistoryCodec.Turn> snapshot=new ArrayList<>(history);
+  new Thread(()->{
+   boolean ok=false;String result="会话未完成，已安全停止";MachineOwner owner=null;
+   try{
+    String key=ctx+":"+profile.threads+":"+profile.batch+":"+profile.microbatch+":"+profile.thinking;
+    owner=machine;
+    if(owner!=null&&(!owner.transport.alive()||!owner.profile.equals(key))){
+     owner.transport.close();if(!owner.transport.awaitStopped(5000))throw new IOException("old worker");
+     synchronized(machineLock){if(machine==owner)machine=null;if(process==owner.child)process=null;owner.lease.close();}
+     owner=null;
+    }
+    if(cancel.get()||!ready())throw new IOException("cancel or model unavailable");
+    if(owner==null){state(l,"正在加载CPU本地会话");owner=createMachine(profile,ctx,key);}
+    else state(l,"复用本地会话，正在计算");
+    final boolean[] thought={false},answer={false};
+    MachineTransport.Result r=owner.transport.request(snapshot,input,profile.tokens,180000,(ch,part)->{
+     String prefix="";
+     if(ch.equals("thinking")&&!thought[0]){thought[0]=true;prefix="[Start thinking]\n";}
+     if(ch.equals("answer")&&!answer[0]){answer[0]=true;if(thought[0])prefix="\n[End thinking]\n";}
+     final String delta=prefix+part;main.post(()->{if(!cancel.get())l.delta(delta);});
+    });
+    if(cancel.get())throw new IOException("cancel");
+    ok=true;result=String.format(Locale.ROOT,"预填 %.2f t/s · 生成 %.2f t/s · KV复用 %d token · RSS %.2f GiB",r.prefill,r.decode,r.cache,(double)owner.peak.get()/GIB)+
+       "\n原生预填="+r.prompt+" · 实际生成="+r.generated+" · 丢弃历史对="+r.dropped+(r.truncated?" · 达到生成限制":"");
+   }catch(Exception e){if(owner!=null)owner.transport.close();if(cancel.get())result="已取消并释放会话";}
+   finally{finish(l,ok,result);}
+  },"gguf-machine-call").start();return true;
+ }
+
  private static final long GIB=1024L*1024*1024, RESERVE=GIB+GIB/2, HARD=6*GIB;
  private static final String RUNNER_SHA="632a549d9d644616214aeb47d15b07608ebcbb4d55bc4768e69ea105ef4289ff";
  public GgufExperiment(Context c){context=c.getApplicationContext();}
@@ -34,7 +134,7 @@ public final class GgufExperiment {
  private void state(Listener l,String s){main.post(new Runnable(){public void run(){l.state(s);}});}
  private void finish(Listener l,boolean ok,String s){busy.set(false);main.post(new Runnable(){public void run(){l.done(ok,s);}});}
  public void cancel(){
-  cancel.set(true);Process p=process;if(p!=null)p.destroyForcibly();
+  cancel.set(true);stopMachine();Process p=process;if(p!=null)p.destroyForcibly();
   InputStream in=importing;if(in!=null)new Thread(new Runnable(){public void run(){try{in.close();}catch(IOException ignored){}}},"gguf-import-cancel").start();
  }
  private boolean begin(){if(!busy.compareAndSet(false,true))return false;cancel.set(false);return true;}
@@ -92,14 +192,12 @@ public final class GgufExperiment {
   if(!line.matches("MMOE_PID [1-9][0-9]{0,8}"))throw new IOException("PID malformed");
   return line.substring(9);
  }
- private static String procIdentity(String pid)throws IOException{
-  try(BufferedReader r=new BufferedReader(new FileReader("/proc/"+pid+"/stat"))){
-   String line=r.readLine();if(line==null)throw new IOException("stat");
-   int end=line.lastIndexOf(") ");if(end<0)throw new IOException("stat");
-   String[] fields=line.substring(end+2).split(" ");
-   if(fields.length<20||!fields[1].equals(Integer.toString(android.os.Process.myPid()))||!fields[19].matches("[0-9]+"))throw new IOException("not own child");
-   return fields[19];
-  }
+ private static ProcCounters procSample(String pid)throws IOException{
+  String stat,io=null;
+  try(BufferedReader r=new BufferedReader(new FileReader("/proc/"+pid+"/stat"))){stat=r.readLine();}
+  if(stat==null)throw new IOException("stat");
+  try(BufferedReader r=new BufferedReader(new FileReader("/proc/"+pid+"/io"))){StringBuilder b=new StringBuilder();String line;while((line=r.readLine())!=null){if(b.length()+line.length()>4096)throw new IOException("io bound");b.append(line).append('\n');}io=b.toString();}catch(IOException ignored){}
+  try{return ProcCounters.parse(stat,io,android.os.Process.myPid());}catch(RuntimeException e){throw new IOException("not owned process",e);}
  }
  private static long field(File f,String key)throws IOException{
   try(BufferedReader r=new BufferedReader(new FileReader(f))){
@@ -128,9 +226,12 @@ public final class GgufExperiment {
   return GgufCore.hex(d.digest()).equals(RUNNER_SHA);
  }
  public boolean generate(String input,int threads,int tokens,Listener l){
+  try{return generate(input,new RunProfile(threads,tokens,false,false),l);}catch(IllegalArgumentException e){return false;}
+ }
+ public boolean generate(String input,RunProfile profile,Listener l){
   final String prompt;
   try{prompt=GgufCore.safePrompt(input);}catch(Exception e){main.post(new Runnable(){public void run(){l.done(false,"问题须为单段、最多256 UTF-8字节");}});return false;}
-  if((threads!=4&&threads!=6)||(tokens!=64&&tokens!=128)||!begin())return false;
+  if(profile==null||!begin())return false;
   new Thread(new Runnable(){public void run(){
    EngineLease lease=EngineLease.tryAcquire();File promptFile=null;Process p=null;
    if(lease==null){finish(l,false,"其他推理任务正在运行");return;}
@@ -146,10 +247,10 @@ public final class GgufExperiment {
     try(FileOutputStream f=new FileOutputStream(promptFile)){f.write(prompt.getBytes(StandardCharsets.UTF_8));}
     if(cancel.get())return;
     if(available()<4*GIB||!cool()||field(new File("/proc/self/status"),"VmRSS")>=HARD){result="启动前安全门禁未通过";return;}
-    List<String> cmd=Arrays.asList(bin.getAbsolutePath(),"-m",model().getAbsolutePath(),"-f",promptFile.getAbsolutePath(),
-      "--mmap","--no-direct-io","--no-repack","--device","none","-ngl","0","--fit","off","-c","512","--no-context-shift","-b","16","-ub","8",
-      "-t",String.valueOf(threads),"-tb","4","-np","1","--no-warmup","--single-turn","--simple-io","--color","off",
-      "--reasoning","off","--show-timings","--perf","--temp","0","-n",String.valueOf(tokens));
+    List<String> cmd=new ArrayList<>(Arrays.asList(bin.getAbsolutePath(),"-m",model().getAbsolutePath(),"-f",promptFile.getAbsolutePath(),
+      "--mmap","--no-direct-io","--no-repack","--device","none","-ngl","0","--fit","off",
+      "-np","1","--no-warmup","--single-turn","--simple-io","--color","off","--show-timings","--perf","--temp","0"));
+    cmd.addAll(profile.args());
     // Android public java.lang.Process has no pid(). Fixed shell only emits its own PID and
     // execs POSITIONAL arguments without interpolation. Prompt never enters this command string.
     List<String> wrapped=new ArrayList<>(Arrays.asList("/system/bin/sh","-c","printf 'MMOE_PID %s\\n' \"$$\"; exec \"$@\"","mm-bridge"));
@@ -163,7 +264,7 @@ public final class GgufExperiment {
     FutureTask<String> pidRead=new FutureTask<String>(new Callable<String>(){public String call()throws Exception{return readPid(stream);}});
     Thread pidThread=new Thread(pidRead,"gguf-pid");pidThread.start();
     String pid=pidRead.get(2,TimeUnit.SECONDS);
-    String identity=procIdentity(pid);
+    ProcCounters firstSample=procSample(pid),lastSample=firstSample;
     if(cancel.get())return;
     final AtomicBoolean failed=new AtomicBoolean(false);
     Thread stderr=new Thread(new Runnable(){public void run(){try(InputStream in=child.getErrorStream()){byte[] b=new byte[8192];while(in.read(b)>0){} }catch(IOException ignored){}}},"gguf-stderr");stderr.start();
@@ -173,7 +274,7 @@ public final class GgufExperiment {
       char[] b=new char[512];int n;while((n=r.read(b))>0)parser.feed(new String(b,0,n));parserResult[0]=parser.finish();
      }catch(Exception e){failed.set(true);}
     }},"gguf-stdout");stdout.start();
-    state(l,"本地运行 · 仅CPU · 512上下文");
+    state(l,"CPU · "+profile.threads+"线程 · "+(profile.thinking?"思考":"快速"));
     String stop=null;long peak=0;File childStatus=new File("/proc/"+pid+"/status"),selfStatus=new File("/proc/self/status");
     while(child.isAlive()){
      if(cancel.get()){stop="已停止";break;}
@@ -181,7 +282,7 @@ public final class GgufExperiment {
      if(SystemClock.elapsedRealtime()-start>180000){stop="180秒超时";break;}
      if(available()<RESERVE||!cool()){stop="内存不足或热状态升高";break;}
      try{
-      if(!procIdentity(pid).equals(identity))throw new IOException("pid changed");
+      lastSample=procSample(pid);if(lastSample.start!=firstSample.start)throw new IOException("pid changed");
       long rss=field(childStatus,"VmRSS"),hwm=field(childStatus,"VmHWM"),self=field(selfStatus,"VmRSS");
       peak=Math.max(peak,Math.max(rss,hwm)+self);
       if(peak>HARD||field(childStatus,"RssAnon")+field(childStatus,"RssShmem")>anonCap){stop="达到内存上限";break;}
@@ -194,7 +295,7 @@ public final class GgufExperiment {
     if(stop!=null){result=stop;return;}
     if(cancel.get()){result="已停止";return;}
     if(peak==0||child.exitValue()!=0||failed.get()||stdout.isAlive()||parserResult[0]==null){result="引擎退出或输出未完整验证";return;}
-    ok=true;result=parserResult[0]+" · 已观测RSS峰值 "+String.format(Locale.ROOT,"%.2f GiB",(double)peak/GIB);
+    ok=true;result=parserResult[0]+" · RSS "+String.format(Locale.ROOT,"%.2f GiB",(double)peak/GIB)+"\n"+firstSample.delta(lastSample);
    }catch(Exception e){if(cancel.get())result="已停止";}
    finally{
     if(p!=null&&p.isAlive()){p.destroyForcibly();try{if(!p.waitFor(5,TimeUnit.SECONDS)){state(l,"旧进程未确认退出，保持推理互斥");return;}}catch(InterruptedException e){Thread.currentThread().interrupt();return;}}
