@@ -1,0 +1,32 @@
+name: MobileMoE deferred mmap ARM64 runner (one build)
+on:
+  push:
+    branches: ['experiment/mobilemoe-v2-defer-mmap-20261224']
+    paths: ['.github/workflows/defer-mmap.yml', 'ci/build-runner.sh', 'defer-mmap.patch']
+permissions:
+  contents: read
+concurrency:
+  group: mobilemoe-defer-mmap-once
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.run_attempt == 1 && github.repository == 'initial2024/mobileoe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build and verify independent Android ARM64 runner
+        run: bash ci/build-runner.sh
+      - name: Deliver temporary runner
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mobilemoe-defer-mmap-b9590-android-arm64
+          path: |
+            deliver/mobilemoe-defer-mmap-b9590-android-arm64.tar.gz
+            deliver/SHA256SUMS
+            deliver/VERIFY.txt
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0

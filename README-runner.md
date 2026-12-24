@@ -1,0 +1,3 @@
+# MobileMoE deferred mmap research runner
+Independent experimental Android 34+ ARM64-dotprod CPU runner. Pinned upstream llama.cpp b9590 d2462f8f7ac6d80070a587ffebf6cd73730f4280. Upstream MIT notices preserved. No model weights, training, UI, telemetry or production app replacement.
+MOBILEMOE_DEFER_MMAP=1 is an opt-in startup mapping change only. Default behavior unchanged. Android/Termux actual launch not yet validated; do not overwrite installed llama-cli. Verify tar archive and internal SHA256SUMS, extract inside Termux private HOME (not shared storage). Only device after verified --version/--help, memory and thermal gates. No bundled model. This is not a promise of inference speed or stability.
