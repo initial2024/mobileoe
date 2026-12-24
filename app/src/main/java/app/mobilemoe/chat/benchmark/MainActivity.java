@@ -77,7 +77,7 @@ public class MainActivity extends Activity {
   super.onCreate(state);
   LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setPadding(24,28,24,16);
   TextView title=new TextView(this);title.setText("MobileMoE V2 · 第一阶段");title.setTextSize(22);root.addView(title);
-  TextView caption=new TextView(this);caption.setText("离线硬件诊断 / 不包含模型 / 不修改原App");root.addView(caption);
+  TextView caption=new TextView(this);caption.setText("离线硬件诊断 / 不包含模型 / 不修改原App\n仅供个人学习与非商业研究/性能测试，非正式产品");root.addView(caption);
   LinearLayout controls=new LinearLayout(this);controls.setOrientation(LinearLayout.HORIZONTAL);
   refresh=new Button(this);refresh.setText("刷新");io=new Button(this);io.setText("测存储");
   Button copy=new Button(this);copy.setText("复制报告");

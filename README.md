@@ -38,3 +38,12 @@ Test the exact header compiled into JNI. This is host arithmetic testing, not An
 
 ## Isolation
 This branch is a diagnostic-only experiment; do not merge into the stable app. Only synthetic test fixtures are included; no device measurements, credentials, chat logs or model weights.
+
+## Alternate verified image build path
+The isolated CI workflow can also use JDK17 javac, Android SDK35 platform/build-tools 35.0.0, and NDK 27.3.13750724 directly (no Gradle/CMake download). The app sources and package stay identical; the workflow validates exact source, signed APK and 16 KiB ARM64 ELF/ZIP alignment before delivery. The test signature is temporary and not a product release key.
+
+## Non-commercial research notice / 非商业使用说明
+本实验版仅供个人学习与非商业研究/性能测试；上游源码和模型遵守各自许可证，不改变上游授权；非正式产品。
+This experimental build is for personal learning and non-commercial research/performance testing only. Upstream source and model licenses continue to apply; this notice does not relicense them. Not a production release.
+
+The newly written standalone diagnostic code and its build/test scripts are licensed under **PolyForm Noncommercial 1.0.0**, not merely an informal usage statement. See [LICENSE.md](LICENSE.md) for the unmodified official text and [NOTICE.md](NOTICE.md) for the licensor and scope. This does not alter the original project or upstream software and model licenses.
