@@ -5,6 +5,7 @@ import android.content.*;
 import android.os.*;
 import android.widget.*;
 import android.view.ViewGroup;
+import android.view.View;
 import java.io.*;
 import java.util.Locale;
 import java.util.concurrent.Executors;
@@ -86,12 +87,17 @@ public class MainActivity extends Activity {
   controls.addView(copy,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1));root.addView(controls);
   ScrollView sc=new ScrollView(this);report=new TextView(this);report.setTextIsSelectable(true);report.setTextSize(14);sc.addView(report);
   root.addView(sc,new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,0,1));setContentView(root);
-  refresh.setOnClickListener(v->update());
-  copy.setOnClickListener(v->{ android.content.ClipboardManager cm=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
-   cm.setPrimaryClip(ClipData.newPlainText("MobileMoE benchmark",output.toString()));Toast.makeText(this,"报告已复制",Toast.LENGTH_SHORT).show();});
-  io.setOnClickListener(v->runStorage());
+  refresh.setOnClickListener(new View.OnClickListener(){ @Override public void onClick(View v){update();} });
+  copy.setOnClickListener(new View.OnClickListener(){ @Override public void onClick(View v){
+   android.content.ClipboardManager cm=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+   cm.setPrimaryClip(ClipData.newPlainText("MobileMoE benchmark",output.toString()));Toast.makeText(MainActivity.this,"报告已复制",Toast.LENGTH_SHORT).show();
+  } });
+  io.setOnClickListener(new View.OnClickListener(){ @Override public void onClick(View v){runStorage();} });
   hardware="正在核验 Vulkan…";update();
-  worker.execute(()->{String result=nativeHardware();runOnUiThread(()->{if(!destroyed){hardware=result;update();}});});
+  worker.execute(new Runnable(){ @Override public void run(){
+   final String result=nativeHardware();
+   runOnUiThread(new Runnable(){ @Override public void run(){if(!destroyed){hardware=result;update();}} });
+  } });
  }
  @Override protected void onStart(){super.onStart();handler.removeCallbacks(watch);handler.post(watch);}
  @Override protected void onStop(){handler.removeCallbacks(watch);super.onStop();}
@@ -104,11 +110,11 @@ public class MainActivity extends Activity {
    previousIo="安全门禁：内存、热状态或剩余空间不足；未开始。";update();return;
   }
   busy=true;io.setEnabled(false);previousIo="正在进行64MiB直读…";update();
-  worker.execute(()->{File f=null;String result;
-   try{File[] stale=getCacheDir().listFiles((dir,name)->name.matches("moe-bench-[0-9]+\\.tmp")); if(stale!=null)for(File old:stale)old.delete();f=File.createTempFile("moe-bench-", ".tmp", getCacheDir());result=nativeStorage(f.getAbsolutePath());}
+  worker.execute(new Runnable(){ @Override public void run(){File f=null;String result;
+   try{File[] stale=getCacheDir().listFiles(new FilenameFilter(){ @Override public boolean accept(File dir,String name){return name.matches("moe-bench-[0-9]+\\.tmp");} }); if(stale!=null)for(File old:stale)old.delete();f=File.createTempFile("moe-bench-", ".tmp", getCacheDir());result=nativeStorage(f.getAbsolutePath());}
    catch(Exception ex){result="本地测试失败: "+ex.getClass().getSimpleName();}
    finally{if(f!=null&&!f.delete())f.deleteOnExit();}
-   String text=result;runOnUiThread(()->{if(!destroyed){busy=false;io.setEnabled(true);previousIo=text;update();}});
-  });
+   final String text=result;runOnUiThread(new Runnable(){ @Override public void run(){if(!destroyed){busy=false;io.setEnabled(true);previousIo=text;update();}} });
+  } });
  }
 }

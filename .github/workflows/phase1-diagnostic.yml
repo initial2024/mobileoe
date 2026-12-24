@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/phase1-diagnostic.yml'
       - 'ci/build-apk.sh'
+      - 'app/src/main/java/app/mobilemoe/chat/benchmark/MainActivity.java'
 permissions:
   contents: read
 concurrency:
