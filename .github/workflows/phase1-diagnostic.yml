@@ -4,6 +4,7 @@ on:
     branches: ['experiment/mobilemoe-v2-phase1-20261224']
     paths:
       - '.github/workflows/phase1-diagnostic.yml'
+      - 'ci/build-apk.sh'
 permissions:
   contents: read
 concurrency:
