@@ -1,0 +1,102 @@
+name: Phase 1 diagnostic (one isolated build)
+on:
+  push:
+    branches: ['experiment/mobilemoe-v2-phase1-20261224']
+    paths:
+      - '.github/workflows/phase1-diagnostic.yml'
+permissions:
+  contents: read
+concurrency:
+  group: phase1-diagnostic-once
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.run_attempt == 1 && github.repository == 'initial2024/mobileoe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      GRADLE_OPTS: "-Dorg.gradle.daemon=false"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Source and synthetic budget gates
+        run: |
+          set -euo pipefail
+          sha256sum -c SOURCE-SHA256SUMS
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=undefined -O2 tests/budget_test.cpp -o /tmp/budget_test
+          /tmp/budget_test
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Pinned Android tools
+        run: |
+          set -euo pipefail
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+          test -x "$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+      - name: Build standalone test-only APK
+        run: gradle --no-daemon --no-build-cache :app:assembleDebug
+      - name: Verify signed APK and native ABI
+        run: |
+          set -euo pipefail
+          bt="$ANDROID_HOME/build-tools/35.0.0"
+          apk="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$apk"
+          mkdir -p deliver
+          cp "$apk" deliver/MobileMoEChat-V2-phase1-benchmark-TEST-ARM64.apk
+          apk="deliver/MobileMoEChat-V2-phase1-benchmark-TEST-ARM64.apk"
+          test "$(stat -c %s "$apk")" -le 5242880
+          {
+            echo "commit=$GITHUB_SHA"
+            echo "tree=$(git rev-parse HEAD^{tree})"
+            echo "runner=$RUNNER_OS $RUNNER_ARCH"
+            echo "DIAGNOSTIC ONLY. No model or device runtime tested."
+            "$bt/apksigner" verify --verbose --print-certs "$apk"
+            "$bt/zipalign" -c -P 16 -v 4 "$apk"
+            "$bt/aapt" dump badging "$apk"
+            "$bt/aapt" dump permissions "$apk"
+            sha256sum "$apk"
+          } | tee deliver/VERIFY.txt
+          grep -q "^package: name='app.mobilemoe.chat.benchmark'" deliver/VERIFY.txt
+          grep -q "^native-code: 'arm64-v8a'" deliver/VERIFY.txt
+          grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" deliver/VERIFY.txt
+          if grep -q 'android.permission.INTERNET' deliver/VERIFY.txt; then echo "Unexpected INTERNET permission"; exit 1; fi
+          python3 - "$apk" <<'PY'
+          import sys,zipfile,struct
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              assert z.testzip() is None
+              libs=[n for n in z.namelist() if n.startswith("lib/") and n.endswith(".so")]
+              assert libs and all(n.startswith("lib/arm64-v8a/") for n in libs), libs
+              assert "lib/arm64-v8a/libmmoeprobe.so" in libs
+              for n in libs:
+                  b=z.read(n)
+                  assert b[:5]==b"\x7fELF\x02" and b[5]==1
+                  assert struct.unpack_from("<H",b,18)[0]==183
+                  phoff=struct.unpack_from("<Q",b,32)[0]; entsize,num=struct.unpack_from("<HH",b,54)
+                  loads=0
+                  for i in range(num):
+                      p=phoff+i*entsize
+                      if struct.unpack_from("<I",b,p)[0]==1:
+                          loads+=1
+                          off,addr=struct.unpack_from("<QQ",b,p+8)
+                          align=struct.unpack_from("<Q",b,p+48)[0]
+                          assert align>=16384 and off%16384==addr%16384, (n,align)
+                  assert loads>0
+                  print(n,"AArch64 ELF64 16 KiB load segments PASS")
+          PY
+          cp SOURCE-SHA256SUMS deliver/SOURCE-SHA256SUMS
+      - name: Deliver one temporary artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mobilemoe-v2-phase1-benchmark-TEST-ARM64
+          path: deliver/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0

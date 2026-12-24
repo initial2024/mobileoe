@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(mmoeprobe LANGUAGES CXX)
+add_library(mmoeprobe SHARED probe.cpp)
+target_compile_features(mmoeprobe PRIVATE cxx_std_17)
+target_compile_options(mmoeprobe PRIVATE -Wall -Wextra)
+target_link_libraries(mmoeprobe PRIVATE dl)
+target_link_options(mmoeprobe PRIVATE -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
