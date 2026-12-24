@@ -129,7 +129,10 @@ fun ModelsScreen(onBack: () -> Unit) {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            DownloadSection()
+            Text("离线实验版：仅使用本机已有模型，不提供网络下载。")
+            OutlinedButton(onClick = { Nav.go(Screen.GGUF_EXPERIMENT) }, modifier = Modifier.fillMaxWidth()) {
+                Text("GGUF · 26B 本地实验")
+            }
 
             SectionTitle("已安装的模型")
             if (models.isEmpty()) {

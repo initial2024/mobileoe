@@ -114,6 +114,8 @@ class RunnerEngine(private val context: Context) {
                 return@withContext GenerateResult(null, -1, false, problem, "", false)
             }
 
+            val sharedLease = app.mobilemoe.chat.gguf.EngineLease.tryAcquire()
+                ?: return@withContext GenerateResult(null, -1, false, "另一个本地模型任务正在运行。", "", false)
             val requestStarted = SystemClock.elapsedRealtimeNanos()
             _running.value = true
             var promptFile: File? = null
@@ -266,10 +268,21 @@ class RunnerEngine(private val context: Context) {
                 }
                 GenerateResult(stats, exit, cancelled, error, stderrTail, sawOutput, repetitionCutoff)
             } finally {
-                process?.let { if (it.isAlive) it.destroyForcibly() }
-                process = null
-                _running.value = false
-                promptFile?.delete()
+                val child = process
+                var stopped = child == null || !child.isAlive
+                try {
+                    if (!stopped && child != null) {
+                        child.destroyForcibly()
+                        stopped = child.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                } finally {
+                    if (stopped) {
+                        process = null
+                        sharedLease.close()
+                    } // If termination is unconfirmed, keep the shared heavy-runner lease locked.
+                    _running.value = false
+                    promptFile?.delete()
+                }
             }
         }
 

@@ -153,6 +153,7 @@ class VoiceManager(private val moe: MoEApp) {
 
     /** One-shot dictation. [onText] gets the final transcript. */
     fun listen(onText: (String) -> Unit) {
+        if (moe.packageName.endsWith(".v2experiment")) { _message.value = "离线实验版已停用系统语音。"; return }
         if (!hasMic()) {
             _message.value = "没有麦克风权限。"
             return
@@ -241,6 +242,7 @@ class VoiceManager(private val moe: MoEApp) {
     // ------------------------------------------------------------------ text -> speech
 
     fun speak(markdown: String, onDone: (() -> Unit)? = null) {
+        if (moe.packageName.endsWith(".v2experiment")) { _message.value = "离线实验版已停用系统朗读。"; onDone?.invoke(); return }
         val text = SpeechText.speakable(markdown)
         if (text.isBlank()) {
             onDone?.invoke()
@@ -358,6 +360,7 @@ class VoiceManager(private val moe: MoEApp) {
     // ------------------------------------------------------------------ hands-free conversation
 
     fun startVoiceChat() {
+        if (moe.packageName.endsWith(".v2experiment")) { _message.value = "离线实验版已停用系统语音。"; return }
         if (_voiceChat.value) return
         _voiceChat.value = true
         emptyRetries = 0

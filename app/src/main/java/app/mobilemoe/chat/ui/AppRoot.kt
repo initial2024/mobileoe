@@ -9,7 +9,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
-enum class Screen { CHAT, MODELS, SETTINGS, BENCHMARK }
+enum class Screen { CHAT, MODELS, SETTINGS, BENCHMARK, GGUF_EXPERIMENT }
 
 @Composable
 fun AppRoot() {
@@ -26,7 +26,7 @@ fun AppRoot() {
     }
 
     BackHandler(enabled = screen != Screen.CHAT) {
-        screen = if (screen == Screen.BENCHMARK) Screen.MODELS else Screen.CHAT
+        screen = if (screen == Screen.BENCHMARK || screen == Screen.GGUF_EXPERIMENT) Screen.MODELS else Screen.CHAT
     }
 
     when (screen) {
@@ -37,5 +37,6 @@ fun AppRoot() {
         Screen.MODELS -> ModelsScreen(onBack = { screen = Screen.CHAT })
         Screen.SETTINGS -> SettingsScreen(onBack = { screen = Screen.CHAT })
         Screen.BENCHMARK -> BenchmarkScreen(onBack = { screen = Screen.MODELS })
+        Screen.GGUF_EXPERIMENT -> GgufExperimentScreen(onBack = { screen = Screen.MODELS })
     }
 }

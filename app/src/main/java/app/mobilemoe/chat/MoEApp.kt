@@ -46,7 +46,7 @@ class MoEApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        cacheDir.listFiles { file -> file.name.startsWith("private-prompt-") }?.forEach { it.delete() }
+        cacheDir.listFiles { file -> file.name.startsWith("private-prompt-") || file.name.startsWith("gguf-prompt-") }?.forEach { it.delete() }
         CrashLog.install(this)
         settings = SettingsStore(this)
         chats = ChatRepository(this)

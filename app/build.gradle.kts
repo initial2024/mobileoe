@@ -8,19 +8,11 @@ android {
     namespace = "app.mobilemoe.chat"
     compileSdk = 35
 
-    signingConfigs {
-        getByName("debug") {
-            // A fixed, throw-away key committed to the repo: every CI build is signed identically, so a
-            // new APK installs as an in-place update (chats are kept). Never publish with this key.
-            storeFile = rootProject.file("keystore/mobilemoe-ci.jks")
-            storePassword = "mobilemoe"
-            keyAlias = "mobilemoe"
-            keyPassword = "mobilemoe"
-        }
-    }
+    // Independent experimental APK uses the default debug key only for unit tests.
+    // Release is unsigned and signed by an isolated temporary key in the guarded workflow.
 
     defaultConfig {
-        applicationId = "app.mobilemoe.chat"
+        applicationId = "app.mobilemoe.chat.v2experiment"
         minSdk = 26            // the bundled llama_main was built against API 26+
         targetSdk = 34
         versionCode = providers.gradleProperty("moe.versionCode").orNull?.toInt() ?: 1
@@ -56,6 +48,7 @@ android {
             useLegacyPackaging = true
             // The binary is already stripped; do not let AGP touch it.
             keepDebugSymbols += "**/libllama_main.so"
+            keepDebugSymbols += "**/libllama_gguf.so"
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
