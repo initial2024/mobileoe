@@ -1,12 +1,12 @@
-name: MobileMoE deferred mmap ARM64 runner (one build)
+name: MobileMoE expert trace ARM64 runner (one build)
 on:
   push:
-    branches: ['experiment/mobilemoe-v2-defer-mmap-20261224']
-    paths: ['.github/workflows/defer-mmap.yml', 'ci/build-runner.sh', 'defer-mmap.patch']
+    branches: ['experiment/mobilemoe-v2-expert-trace-20261224']
+    paths: ['.github/workflows/defer-mmap.yml', 'ci/build-runner.sh', 'defer-mmap.patch', 'expert-trace.patch']
 permissions:
   contents: read
 concurrency:
-  group: mobilemoe-defer-mmap-once
+  group: mobilemoe-expert-trace-once
   cancel-in-progress: false
 jobs:
   build:
@@ -22,9 +22,9 @@ jobs:
       - name: Deliver temporary runner
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: mobilemoe-defer-mmap-b9590-android-arm64
+          name: mobilemoe-expert-trace-b9590-android-arm64
           path: |
-            deliver/mobilemoe-defer-mmap-b9590-android-arm64.tar.gz
+            deliver/mobilemoe-expert-trace-b9590-android-arm64.tar.gz
             deliver/SHA256SUMS
             deliver/VERIFY.txt
           if-no-files-found: error

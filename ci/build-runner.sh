@@ -2,6 +2,7 @@
 set -euo pipefail
 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 echo 'ce4a07e9b6d9b443b611522a9212d95511b77f49783bc26a5729cd0f447e3b88  defer-mmap.patch' | sha256sum -c -
+echo '923a13bf8d53af655ea6736bbb6960d29417d8cf3d60e737f7e734bbd7e603b0  expert-trace.patch' | sha256sum -c -
 ndk="$ANDROID_HOME/ndk/27.3.13750724"
 test -f "$ndk/build/cmake/android.toolchain.cmake"
 grep -E '^Pkg\.Revision[[:space:]]*=[[:space:]]*27\.3\.13750724[[:space:]]*$' "$ndk/source.properties"
@@ -19,6 +20,11 @@ test "$(git diff --name-only)" = src/llama-mmap.cpp
 cp src/llama-mmap.cpp "$root/review/patched/src/"
 cp "$root/verify.py" "$root/review/"
 (cd "$root/review" && python3 verify.py) | tee "$root/deliver/VERIFY.txt"
+test "$(git hash-object ggml/src/ggml-cpu/ggml-cpu.c)" = af7827aec39b798103d4819e991dbd832553641f
+git apply --check "$root/expert-trace.patch"
+git apply "$root/expert-trace.patch"
+test "$(git diff --name-only)" = "$(printf 'ggml/src/ggml-cpu/ggml-cpu.c\nsrc/llama-mmap.cpp')"
+echo 'PASS: pinned CPU source and isolated trace apply' | tee -a "$root/deliver/VERIFY.txt"
 cmake -S . -B "$root/android-build" -G Ninja \
  -DCMAKE_BUILD_TYPE=Release \
  -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
@@ -66,15 +72,17 @@ v=subprocess.check_output(['readelf','--version-info',str(p)],text=True)
 assert 'GLIBC_' not in v and 'GLIBCXX_' not in v, "GNU userspace ABI"
 assert b'MOBILEMOE_DEFER_MMAP' in b and b'mobilemoe: deferred mmap' in b
 print('PASS: AArch64 Android PIE, 16-KiB load alignment, Bionic linker, static C++/internal libraries, deps=',deps)
+assert b'MOBILEMOE_EXPERT_TRACE' in b and b'MMOE_TRACE_TRUNCATED' in b and b'MMOE_TRACE ' in b
+print('PASS: expert trace opt-in and bounded marker present.')
 print('PASS: opt-in marker present. Device execution NOT tested.')
 PY
 cp LICENSE "$root/runner/LICENSE-upstream"
-cp "$root/defer-mmap.patch" "$root/runner/"
+cp "$root/defer-mmap.patch" "$root/expert-trace.patch" "$root/runner/"
 # Include all license files in vendored code; models not included.
 find vendor ggml -type f \( -iname 'LICENSE*' -o -iname 'NOTICE*' -o -iname 'COPYING*' \) -print0 | xargs -0 -r cp --parents -t "$root/runner/"
 printf 'upstream=%s\nbuild_repository_commit=%s\nndk=27.3.13750724\nandroid_api=34\nabi=arm64-v8a\ncpu_features=armv8.2-a+dotprod\n' "$(git rev-parse HEAD)" "$GITHUB_SHA" > "$root/runner/SOURCE.txt"
 cat "$root/README-runner.md" > "$root/runner/README.md"
 cp "$root/deliver/VERIFY.txt" "$root/runner/VERIFY.txt"
 (cd "$root/runner" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
-tar -czf "$root/deliver/mobilemoe-defer-mmap-b9590-android-arm64.tar.gz" -C "$root" runner
-(cd "$root/deliver" && sha256sum mobilemoe-defer-mmap-b9590-android-arm64.tar.gz VERIFY.txt > SHA256SUMS)
+tar -czf "$root/deliver/mobilemoe-expert-trace-b9590-android-arm64.tar.gz" -C "$root" runner
+(cd "$root/deliver" && sha256sum mobilemoe-expert-trace-b9590-android-arm64.tar.gz VERIFY.txt > SHA256SUMS)

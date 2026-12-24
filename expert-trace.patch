@@ -1,0 +1,33 @@
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1625,6 +1625,30 @@
+                 matrix_row_counts[i02] += 1;
+             }
+         }
++        // Optional trace only; no load, eviction, or router modifications.
++        const char * trace = getenv("MOBILEMOE_EXPERT_TRACE");
++        if (trace && strcmp(trace, "1") == 0 &&
++                src0->ne[3] == 1 && n_as > 0 && n_as <= 1024) {
++            static atomic_int trace_count = 0;
++            static atomic_int trace_op = 0;
++            const int op = atomic_fetch_add_explicit(&trace_op, 1, memory_order_relaxed);
++            for (int a = 0; a < n_as; ++a) {
++                if (!matrix_row_counts[a]) continue;
++                const int seq = atomic_fetch_add_explicit(&trace_count, 1, memory_order_relaxed);
++                if (seq == 100000) {
++                    fprintf(stderr, "MMOE_TRACE_TRUNCATED\n");
++                }
++                if (seq >= 100000) break;
++                // Tensor name must be a single unambiguous trace field.
++                const char * name = src0->name;
++                if (!name[0] || strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != strlen(name)) {
++                    fprintf(stderr, "MMOE_TRACE_UNSUPPORTED_NAME\n");
++                    continue;
++                }
++                fprintf(stderr, "MMOE_TRACE %d %d %s %d %zu %" PRId64 "\n",
++                        seq, op, name, a, nb02, matrix_row_counts[a]);
++            }
++        }
+     }
+ 
+     // reset current_chunk
