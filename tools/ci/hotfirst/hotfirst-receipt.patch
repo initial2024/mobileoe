@@ -1,0 +1,49 @@
+--- a/tools/cli/cli.cpp
++++ b/tools/cli/cli.cpp
+@@ -382,6 +382,8 @@
+ extern "C" void mobilemoe_profile_end(uint64_t out[20]);
+ #if defined(__ANDROID__)
+ extern "C" int mm_pf_enabled(void);
++extern "C" int mm_pf_hot_enabled(void);
++extern "C" void mm_pf_pair_stats(uint64_t out[2]);
+ extern "C" void mm_pf_stats_reset(void);
+ extern "C" void mm_pf_stats(uint64_t out[5]);
+ #endif
+@@ -445,11 +447,12 @@
+ #endif
+     const char * profile_env = std::getenv("MOBILEMOE_PROFILE");
+     const bool profile_enabled = profile_env && std::string(profile_env) == "1";
+-    bool prefetch_enabled = false;
++    bool prefetch_enabled = false, hot_configured = false;
+ #if defined(__ANDROID__)
+     prefetch_enabled = mm_pf_enabled() != 0;
+-#endif
+-    mobilemoe_emit({{"kind","ready"},{"context",meta.slot_n_ctx},{"iq2_fused",actual_iq2_fused},{"profile_active",profile_enabled},{"flat_configured",mobilemoe_flat_enabled()!=0},{"prefetch_configured",prefetch_enabled}});
++    hot_configured = mm_pf_hot_enabled() != 0;
++#endif
++    mobilemoe_emit({{"kind","ready"},{"context",meta.slot_n_ctx},{"iq2_fused",actual_iq2_fused},{"profile_active",profile_enabled},{"flat_configured",mobilemoe_flat_enabled()!=0},{"prefetch_configured",prefetch_enabled},{"hot_configured",hot_configured}});
+     cli.defaults.cache_prompt = true;
+     int64_t last_id = 0;
+     llama_tokens prior_prompt;
+@@ -503,9 +506,10 @@
+                 mobilemoe_emit({{"kind","delta"},{"id",id},{"channel",thought ? "thinking" : "answer"},{"hex",mobilemoe_hex(bytes)}});
+             }, &completed, &truncated);
+             uint64_t profile[20] = {};
+-            uint64_t prefetch[5] = {};
++            uint64_t prefetch[5] = {}, hot[2] = {};
+ #if defined(__ANDROID__)
+             mm_pf_stats(prefetch);
++            mm_pf_pair_stats(hot);
+ #endif
+             mobilemoe_profile_end(profile);
+             if (!completed || answer.empty()) {
+@@ -527,7 +531,8 @@
+                 {"prefill_tps",timings.prompt_per_second},{"decode_tps",timings.predicted_per_second},
+                 {"draft_n",timings.draft_n},{"draft_accepted",timings.draft_n_accepted},{"flat_ops",mobilemoe_flat_count()},
+                 {"pf_attempts",prefetch[0]},{"pf_hints",prefetch[1]},{"pf_bytes",prefetch[2]},
+-                {"pf_resident",prefetch[3]},{"pf_errors",prefetch[4]}});
++                {"pf_resident",prefetch[3]},{"pf_errors",prefetch[4]},
++                {"hot_scans",hot[0]},{"hot_swaps",hot[1]}});
+         } catch (const std::exception &) {
+             mobilemoe_emit({{"kind","fatal"},{"id",id},{"code","invalid_or_failed_request"}});
+             return 1;

@@ -1,0 +1,146 @@
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1623,6 +1623,9 @@
+     char (*atomic_current_chunk)[CACHE_LINE_SIZE] = // [n_as]
+         incr_ptr_aligned(&wdata_cur, CACHE_LINE_SIZE * n_as, CACHE_LINE_SIZE);
+ 
++#if defined(__ANDROID__)
++    struct mm_pf_pair * hot_pair = incr_ptr_aligned(&wdata_cur, sizeof(struct mm_pf_pair), sizeof(int));
++#endif
+     GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
+ 
+     if (src1->type != vec_dot_type) {
+@@ -1679,6 +1682,17 @@
+         }
+     }
+ 
++#if defined(__ANDROID__)
++    const bool pf_shape = !params->use_ref && !ggml_is_numa() && ids->ne[1] == 1 && n_ids == 8 && n_as == 128 &&
++        ((src0->type == GGML_TYPE_IQ2_XXS && ne00 == 2816 && ne01 == 1408) ||
++         ((src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_Q4_0) && ne00 == 704 && ne01 == 2816));
++    if (ith == 0) {
++        *hot_pair = (struct mm_pf_pair){-1, -1, 0};
++        if (pf_shape && mm_pf_hot_enabled() && !mobilemoe_flat_enabled()) {
++            (void) mm_pf_pair_prepare(matrix_row_counts, src0->data, nb02, hot_pair);
++        }
++    }
++#endif
+     // reset current_chunk
+     for (int cur_a = ith; cur_a < n_as; cur_a += nth) {
+         atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
+@@ -1692,12 +1706,20 @@
+ 
+ #if defined(__ANDROID__)
+     bool pf_considered = false;
+-    const bool pf_requested = ith == 0 && mm_pf_enabled() && !params->use_ref && !ggml_is_numa() &&
+-        ids->ne[1] == 1 && n_ids == 8 && n_as == 128 &&
+-        ((src0->type == GGML_TYPE_IQ2_XXS && ne00 == 2816 && ne01 == 1408) ||
+-         ((src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_Q4_0) && ne00 == 704 && ne01 == 2816));
+-#endif
+-    for (int cur_a = 0; cur_a < n_as; ++cur_a) {
++    const bool pf_requested = ith == 0 && mm_pf_enabled() && !mm_pf_hot_enabled() && pf_shape;
++    // Before the existing barrier worker0 published one immutable common pair.
++    // Hint later expert AFTER barrier; other workers may begin the hot one.
++    if (ith == 0 && hot_pair->first >= 0) {
++        const int later = hot_pair->swapped ? hot_pair->first : hot_pair->second;
++        (void) mm_pf_hint((const char *)src0->data + later * nb02, nb02);
++        pf_considered = true;
++    }
++#endif
++    for (int cur_pos = 0; cur_pos < n_as; ++cur_pos) {
++        int cur_a = cur_pos;
++#if defined(__ANDROID__)
++        cur_a = mm_pf_ordered_expert(cur_pos, hot_pair);
++#endif
+         const int64_t cne1 = matrix_row_counts[cur_a];
+ 
+         if (cne1 == 0) {
+@@ -2913,6 +2935,9 @@
+                         cur += n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping) + sizeof(int64_t);
+                         // atomic_current_chunk
+                         cur += CACHE_LINE_SIZE*n_as + CACHE_LINE_SIZE;
++#if defined(__ANDROID__)
++                        cur += sizeof(struct mm_pf_pair) + sizeof(int);
++#endif
+                     } break;
+                 case GGML_OP_OUT_PROD:
+                     {
+--- a/ggml/src/ggml-cpu/mobilemoe-prefetch.c
++++ b/ggml/src/ggml-cpu/mobilemoe-prefetch.c
+@@ -16,9 +16,12 @@
+ struct range { uintptr_t owner, lo, hi; };
+ static struct range regions[CAP_REGIONS];
+ static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+-static atomic_uint_fast64_t counts[5];
+-int mm_pf_enabled(void){const char*p=getenv("MOBILEMOE_EXPERT_PREFETCH");return p&&strcmp(p,"1")==0;}
+-void mm_pf_stats_reset(void){for(int i=0;i<5;i++)atomic_store(&counts[i],0);}
++static atomic_uint_fast64_t counts[5], pair_counts[2];
++static int flag(const char *name){const char*p=getenv(name);return p&&strcmp(p,"1")==0;}
++int mm_pf_hot_enabled(void){return flag("MOBILEMOE_EXPERT_HOT_FIRST")&&!flag("MOBILEMOE_EXPERT_PREFETCH");}
++int mm_pf_enabled(void){return flag("MOBILEMOE_EXPERT_PREFETCH")||mm_pf_hot_enabled();}
++void mm_pf_stats_reset(void){for(int i=0;i<5;i++)atomic_store(&counts[i],0);for(int i=0;i<2;i++)atomic_store(&pair_counts[i],0);}
++void mm_pf_pair_stats(uint64_t out[2]){for(int i=0;i<2;i++)out[i]=atomic_load(&pair_counts[i]);}
+ void mm_pf_stats(uint64_t out[5]){for(int i=0;i<5;i++)out[i]=atomic_load(&counts[i]);}
+ static size_t page_size(void){long p=sysconf(_SC_PAGESIZE);return p>0&&(p&(p-1))==0?(size_t)p:0;}
+ static int inward(uintptr_t a,size_t size,size_t p,uintptr_t*lo,uintptr_t*hi){
+@@ -80,6 +83,41 @@
+  }
+  return n==8&&first==current?next:-1;
+ }
++// Caller performs the advisory hint AFTER publishing the common schedule at
++// the existing compute barrier. Workers already execute the resident expert.
++static int registered(uintptr_t lo,uintptr_t hi){
++ for(int i=0;i<CAP_REGIONS;i++)if(regions[i].owner&&lo>=regions[i].lo&&hi<=regions[i].hi)return 1;
++ return 0;
++}
++static int swap_for_residency(size_t hot1,size_t n1,size_t hot2,size_t n2){
++ if(!n1||!n2||hot1>n1||hot2>n2||n1>CAP_PAGES||n2>CAP_PAGES)return 0;
++ // Second >=75% resident and at least 25 percentage points hotter, conservatively.
++ return 4*hot2>=3*n2 && 4*(hot2*n1)>=4*(hot1*n2)+n1*n2;
++}
++int mm_pf_pair_prepare(const int64_t routes[128],const void*base,size_t stride,struct mm_pf_pair*out){
++ if(!out)return 0;
++ *out=(struct mm_pf_pair){-1,-1,0};
++ if(!routes||!base||!mm_pf_hot_enabled()||!stride||stride>MAX_RANGE)return 0;
++ int first=-1,second=-1,n=0;
++ for(int i=0;i<128;i++){
++  if(!routes[i])continue;
++  if(routes[i]!=1||n>=8)return 0;
++  if(n==0)first=i;else if(n==1)second=i;n++;
++ }
++ if(n!=8)return 0;
++ uintptr_t a=(uintptr_t)base,lo1,hi1,lo2,hi2;size_t p=page_size();
++ if((size_t)second>(UINTPTR_MAX-a)/stride || !inward(a+(size_t)first*stride,stride,p,&lo1,&hi1) || !inward(a+(size_t)second*stride,stride,p,&lo2,&hi2))return 0;
++ size_t n1=(hi1-lo1)/p,n2=(hi2-lo2)/p;
++ if(!n1||!n2||n1>CAP_PAGES||n2>CAP_PAGES||hi1>lo2)return 0;
++ pthread_mutex_lock(&lock);
++ if(!registered(lo1,hi1)||!registered(lo2,hi2)){pthread_mutex_unlock(&lock);return 0;}
++ unsigned char v1[CAP_PAGES],v2[CAP_PAGES];
++ if(mincore((void*)lo1,hi1-lo1,v1)||mincore((void*)lo2,hi2-lo2,v2)){pthread_mutex_unlock(&lock);return 0;}
++ size_t hot1=0,hot2=0;for(size_t i=0;i<n1;i++)hot1+=(v1[i]&1)!=0;for(size_t i=0;i<n2;i++)hot2+=(v2[i]&1)!=0;
++ int sw=swap_for_residency(hot1,n1,hot2,n2);
++ *out=(struct mm_pf_pair){first,second,sw};atomic_fetch_add(&pair_counts[0],1);if(sw)atomic_fetch_add(&pair_counts[1],1);
++ pthread_mutex_unlock(&lock);return 1;
++}
+ int mm_pf_hint(const void*addr,size_t size){
+  if(!mm_pf_enabled())return 0;
+  uintptr_t lo,hi;size_t p=page_size();
+--- a/ggml/src/ggml-cpu/mobilemoe-prefetch.h
++++ b/ggml/src/ggml-cpu/mobilemoe-prefetch.h
+@@ -8,6 +8,16 @@
+ // Owner must be the unique base of a known read-only file-backed map.
+ // Register only after mmap; subtract/remove immediately BEFORE munmap.
+ int mm_pf_enabled(void);
++int mm_pf_hot_enabled(void);
++struct mm_pf_pair { int first, second; int swapped; };
++static inline int mm_pf_ordered_expert(int pos,const struct mm_pf_pair *p){
++ if(p->swapped){if(pos==p->first)return p->second;if(pos==p->second)return p->first;}
++ return pos;
++}
++// Exactly 8 unique, already selected experts; return 0 on ambiguous/invalid range.
++int mm_pf_pair_prepare(const int64_t counts[128], const void *base, size_t stride, struct mm_pf_pair *out);
++void mm_pf_pair_stats(uint64_t out[2]); // valid residency scans, swaps
++
+ int mm_pf_register(void *owner,size_t size);
+ void mm_pf_subtract(void *owner,void *addr,size_t size);
+ void mm_pf_remove(void *owner);
