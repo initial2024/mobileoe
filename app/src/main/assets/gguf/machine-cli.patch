@@ -82,7 +82,7 @@
                  break;
              }
              result = rd.next(should_stop);
-@@ -352,6 +371,132 @@
+@@ -352,6 +371,150 @@
      return matches;
  }
  
@@ -90,6 +90,11 @@
 +#if defined(__aarch64__)
 +extern "C" int mobilemoe_iq2_fused_active(void);
 +#endif
++extern "C" int mobilemoe_flat_enabled(void);
++extern "C" void mobilemoe_flat_reset(void);
++extern "C" unsigned mobilemoe_flat_count(void);
++extern "C" void mobilemoe_profile_begin(int enabled);
++extern "C" void mobilemoe_profile_end(uint64_t out[14]);
 +// Offline app machine protocol. Full retained history supplied per request; native server owns KV.
 +// stdout records are prefixed; content bytes hex-encoded so split UTF-8 never corrupts JSON.
 +static void mobilemoe_emit(const json & value) {
@@ -148,7 +153,9 @@
 +#if defined(__aarch64__)
 +    actual_iq2_fused = mobilemoe_iq2_fused_active();
 +#endif
-+    mobilemoe_emit({{"kind","ready"},{"context",meta.slot_n_ctx},{"iq2_fused",actual_iq2_fused}});
++    const char * profile_env = std::getenv("MOBILEMOE_PROFILE");
++    const bool profile_enabled = profile_env && std::string(profile_env) == "1";
++    mobilemoe_emit({{"kind","ready"},{"context",meta.slot_n_ctx},{"iq2_fused",actual_iq2_fused},{"profile_active",profile_enabled},{"flat_configured",mobilemoe_flat_enabled()!=0}});
 +    cli.defaults.cache_prompt = true;
 +    int64_t last_id = 0;
 +    llama_tokens prior_prompt;
@@ -193,18 +200,29 @@
 +            mobilemoe_emit({{"kind","plan"},{"id",id},{"context",meta.slot_n_ctx},{"prompt_tokens",prompt_tokens},{"dropped_pairs",dropped},{"prior_prompt_common",prior_common},{"prior_prompt_tokens",prior_prompt.size()}});
 +            result_timings timings{};
 +            bool completed = false, truncated = false;
++            mobilemoe_flat_reset();
++            mobilemoe_profile_begin(profile_enabled ? 1 : 0);
 +            const std::string answer = cli.generate_completion(timings, [&](const std::string & bytes, bool thought) {
 +                mobilemoe_emit({{"kind","delta"},{"id",id},{"channel",thought ? "thinking" : "answer"},{"hex",mobilemoe_hex(bytes)}});
 +            }, &completed, &truncated);
++            uint64_t profile[14] = {};
++            mobilemoe_profile_end(profile);
 +            if (!completed || answer.empty()) {
 +                mobilemoe_emit({{"kind","error"},{"id",id},{"code","incomplete"}});
 +                return 1; // cancel/release this worker; never silently reuse failed KV
++            }
++            if (profile_enabled) {
++                mobilemoe_emit({{"kind","profile"},{"id",id},{"graphs",std::min<uint64_t>(profile[13],256)},{"limited",profile[13]>256},
++                    {"wall_us",profile[0]},{"iq2_us",profile[1]},{"down_us",profile[2]},{"other_moe_us",profile[3]},
++                    {"dense_attn_us",profile[4]},{"fused_us",profile[5]},{"other_us",profile[6]},
++                    {"iq2_n",profile[7]},{"down_n",profile[8]},{"other_moe_n",profile[9]},
++                    {"dense_attn_n",profile[10]},{"fused_n",profile[11]},{"other_n",profile[12]}});
 +            }
 +            prior_prompt = current_prompt; // only a successfully finished native turn
 +            mobilemoe_emit({{"kind","done"},{"id",id},{"truncated",truncated},
 +                {"prompt_n",timings.prompt_n},{"cache_n",timings.cache_n},{"generated_n",timings.predicted_n},
 +                {"prefill_tps",timings.prompt_per_second},{"decode_tps",timings.predicted_per_second},
-+                {"draft_n",timings.draft_n},{"draft_accepted",timings.draft_n_accepted}});
++                {"draft_n",timings.draft_n},{"draft_accepted",timings.draft_n_accepted},{"flat_ops",mobilemoe_flat_count()}});
 +        } catch (const std::exception &) {
 +            mobilemoe_emit({{"kind","fatal"},{"id",id},{"code","invalid_or_failed_request"}});
 +            return 1;
@@ -215,7 +233,7 @@
  static constexpr size_t FILE_GLOB_MAX_RESULTS = 100;
  
  // satisfies -Wmissing-declarations
-@@ -401,23 +546,34 @@
+@@ -401,23 +564,34 @@
      SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
  #endif
  

@@ -14,9 +14,16 @@ mkdir -p "$out"
 git -C "$upstream" worktree add --detach "$out/source" d2462f8f7ac6d80070a587ffebf6cd73730f4280
 cd "$out/source"
 test "$(git hash-object ggml/src/ggml-cpu/arch/arm/quants.c)" = fe621332970829fc446107cdc3ef3b06eff81ee7
-git apply --check "$here/defer-mmap.patch" "$here/machine-cli.patch" "$here/iq2-fused.patch"
-git apply "$here/defer-mmap.patch" "$here/machine-cli.patch" "$here/iq2-fused.patch"
-test "$(git diff --name-only | LC_ALL=C sort | paste -sd,)" = ggml/src/ggml-cpu/arch/arm/quants.c,src/llama-mmap.cpp,tools/cli/cli.cpp
+git apply --check "$here/defer-mmap.patch" "$here/machine-cli.patch" "$here/iq2-fused.patch" "$here/profile-snapshot.patch" "$here/flat-expert-queue.patch"
+git apply "$here/defer-mmap.patch" "$here/machine-cli.patch" "$here/iq2-fused.patch" "$here/profile-snapshot.patch" "$here/flat-expert-queue.patch"
+test "$(git diff --name-only | LC_ALL=C sort | paste -sd,)" = ggml/src/ggml-cpu/arch/arm/quants.c,ggml/src/ggml-cpu/ggml-cpu.c,src/llama-mmap.cpp,tools/cli/cli.cpp
+# Separate model-free native selftest, compiled with identical pinned backend and flags.
+cp "$here/flat-selftest.cpp" tools/cli/mobilemoe-flat-selftest.cpp
+cat >> tools/cli/CMakeLists.txt <<'CMAKE'
+add_executable(mobilemoe-flat-selftest mobilemoe-flat-selftest.cpp)
+target_link_libraries(mobilemoe-flat-selftest PRIVATE ggml)
+target_compile_features(mobilemoe-flat-selftest PRIVATE cxx_std_17)
+CMAKE
 cmake -S . -B "$out/build" -G Ninja \
  -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-34 -DANDROID_STL=c++_static \
@@ -27,7 +34,7 @@ cmake -S . -B "$out/build" -G Ninja \
  -DGGML_CUDA=OFF -DGGML_RPC=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
  -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF \
  -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_LLGUIDANCE=OFF -DMTMD_VIDEO=OFF
-cmake --build "$out/build" --target llama-cli --parallel 2
+cmake --build "$out/build" --target llama-cli mobilemoe-flat-selftest --parallel 2
 # Verify actual ARM64 compiled object contains SDOT and active receipt function.
 objdump="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
 nm="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
@@ -49,6 +56,26 @@ bin="$out/libllama_machine.so"
 cp "$out/build/bin/llama-cli" "$bin"
 "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$bin"
 chmod 755 "$bin"
+test -x "$out/build/bin/mobilemoe-flat-selftest"
+cp "$out/build/bin/mobilemoe-flat-selftest" "$out/mobilemoe-flat-selftest"
+"$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$out/mobilemoe-flat-selftest"
+# Verify separate device executable: ELF64 ARM64 Android, 16KiB LOAD, no host linker/rpath.
+python3 - "$out/mobilemoe-flat-selftest" <<'PY3'
+import pathlib,sys,struct,subprocess,re
+p=pathlib.Path(sys.argv[1]); b=p.read_bytes()
+assert b[:6]==b'\x7fELF\x02\x01' and struct.unpack_from('<HH',b,16)==(3,183)
+off=struct.unpack_from('<Q',b,32)[0];size,count=struct.unpack_from('<HH',b,54)
+loads=[struct.unpack_from('<IIQQQQQQ',b,off+i*size) for i in range(count)]
+loads=[x for x in loads if x[0]==1]
+assert loads and all(x[7]>=16384 and x[2]%16384==x[3]%16384 for x in loads)
+assert 'Requesting program interpreter: /system/bin/linker64' in subprocess.check_output(['readelf','-lW',str(p)],text=True)
+d=subprocess.check_output(['readelf','-dW',str(p)],text=True)
+deps=re.findall(r'NEEDED.*\[(.*?)\]',d)
+assert deps and set(deps)<= {'libc.so','libm.so','libdl.so','liblog.so','libandroid.so'}
+assert not re.search(r'\((?:RPATH|RUNPATH)\)',d)
+assert b'PASS_ALL_3' in b and b'MOBILEMOE_FLAT_EXPERTS' in b
+print('PASS ARM64 synthetic-test executable ELF; DEVICE EXECUTION NOT RUN')
+PY3
 python3 - "$bin" <<'PY2'
 import pathlib,sys,struct,subprocess,re
 p=pathlib.Path(sys.argv[1]); b=p.read_bytes()
@@ -63,7 +90,7 @@ d=subprocess.check_output(['readelf','-dW',str(p)],text=True)
 deps=re.findall(r'NEEDED.*\[(.*?)\]',d)
 assert deps and set(deps)<= {'libc.so','libm.so','libdl.so','liblog.so','libandroid.so'}
 assert not re.search(r'\((?:RPATH|RUNPATH)\)',d)
-assert all(marker in b for marker in [b'MOBILEMOE_DEFER_MMAP',b'MOBILEMOE_MACHINE',b'MMOE_JSON',b'dropped_pairs',b'MOBILEMOE_IQ2_FUSED',b'iq2_fused'])
+assert all(marker in b for marker in [b'MOBILEMOE_DEFER_MMAP',b'MOBILEMOE_MACHINE',b'MMOE_JSON',b'dropped_pairs',b'MOBILEMOE_IQ2_FUSED',b'iq2_fused',b'profile_active',b'wall_us',b'flat_configured',b'flat_ops',b'MOBILEMOE_FLAT_EXPERTS'])
 print('PASS static ARM64 Android ELF checks; device inference untested')
 PY2
 sha256sum "$bin" | awk '{print $1}' > "$out/MACHINE_SHA256"

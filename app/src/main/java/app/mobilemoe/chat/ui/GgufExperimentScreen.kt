@@ -110,6 +110,8 @@ import kotlinx.coroutines.withContext
     var prefillLarge by remember { mutableStateOf(false) }
     var lookup by remember { mutableStateOf(false) }
     var fused by remember { mutableStateOf(false) }
+    var profiling by remember { mutableStateOf(false) }
+    var flat by remember { mutableStateOf(false) }
     var options by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf<String?>(null) }
@@ -240,8 +242,11 @@ import kotlinx.coroutines.withContext
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf(4096,8192).forEach { c -> FilterChip(selected = ctx == c, onClick = { experiment.cancel(); ctx = c }, label = { Text("$c 实验") }, enabled = !locked) }
                     }
-                    FilterChip(selected = lookup, onClick = { experiment.cancel(); lookup = !lookup; if (lookup) fused = false }, label = { Text("N-gram 推测（实验）") }, enabled = !locked)
-                    FilterChip(selected = fused, onClick = { experiment.cancel(); fused = !fused; if (fused) lookup = false }, label = { Text("IQ2融合核（实验）") }, enabled = !locked)
+                    FilterChip(selected = lookup, onClick = { experiment.cancel(); lookup = !lookup; if (lookup) { fused = false; flat = false } }, label = { Text("N-gram 推测（实验）") }, enabled = !locked)
+                    FilterChip(selected = fused, onClick = { experiment.cancel(); fused = !fused; if (fused) { lookup = false; flat = false } }, label = { Text("IQ2融合核（实验）") }, enabled = !locked)
+                    FilterChip(selected = flat, onClick = { experiment.cancel(); flat = !flat; if (flat) { fused = false; lookup = false } }, label = { Text("跨专家队列（实验）") }, enabled = !locked)
+                    FilterChip(selected = profiling, onClick = { experiment.cancel(); profiling = !profiling }, label = { Text("算子诊断（实验）") }, enabled = !locked)
+                    Text("诊断会增加少量开销；仅采集算子时间，不记录输入或生成内容。", style = MaterialTheme.typography.labelSmall)
                     Text("实验上下文仍受6GiB/1.5GiB、热状态和180秒保护；推测只对重复模式可能有效。", style = MaterialTheme.typography.labelSmall)
                 }
                 Text(if (machineReady) "上下文由原生分词计数；未通过资源门禁自动停止。" else "单轮512ctx；8线程和较大预填不保证更快。", style = MaterialTheme.typography.labelSmall)
@@ -274,7 +279,7 @@ import kotlinx.coroutines.withContext
                 if (busy) OutlinedButton(onClick = { experiment.cancel(); status = "停止中…" }) { Text("停止") }
                 else Button(enabled = ready && !storageBusy && turns.size < HistoryCodec.MAX_TURNS && prompt.isNotBlank(), onClick = {
                     activeQuestion = prompt; reply = ""
-                    val profile = RunProfile(threads, tokens, thinking, prefillLarge, machineReady && lookup, machineReady && fused)
+                    val profile = RunProfile(threads, tokens, thinking, prefillLarge, machineReady && lookup, machineReady && fused, machineReady && profiling, machineReady && flat)
                     busy = if (machineReady) experiment.generateSession(prompt, profile, ctx, turns.toList(), listener)
                         else experiment.generate(prompt, profile, listener)
                     if (busy) { status = "准备生成"; prompt = "" }

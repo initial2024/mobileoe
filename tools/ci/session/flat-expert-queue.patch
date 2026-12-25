@@ -1,0 +1,65 @@
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1525,3 +1525,52 @@
++static atomic_uint mobilemoe_flat_ops;
++int mobilemoe_flat_enabled(void);
++void mobilemoe_flat_reset(void);
++unsigned mobilemoe_flat_count(void);
++int mobilemoe_flat_enabled(void) {
++    const char * opt = getenv("MOBILEMOE_FLAT_EXPERTS");
++    return opt && strcmp(opt, "1") == 0;
++}
++void mobilemoe_flat_reset(void) { atomic_store(&mobilemoe_flat_ops, 0); }
++unsigned mobilemoe_flat_count(void) { return atomic_load(&mobilemoe_flat_ops); }
++// Experimental single-token cross-expert queue, explicitly opt-in; exact original dot kernel.
++static bool mobilemoe_flat_expert_queue(
++        const struct ggml_compute_params * params, struct ggml_tensor * dst,
++        const struct ggml_tensor * src0, const struct ggml_tensor * src1,
++        const struct ggml_tensor * ids, const int64_t * counts,
++        const struct mmid_row_mapping * matrix_rows, atomic_int * next,
++        const bool src1_cont, const enum ggml_type vec_dot_type) {
++    if (!mobilemoe_flat_enabled() || params->use_ref || params->nth < 2 ||
++            ggml_is_numa() || ids->ne[0] != 8 || ids->ne[1] != 1 ||
++            src0->ne[2] != 128 ||
++            !((src0->type == GGML_TYPE_IQ2_XXS && src0->ne[0] == 2816 && src0->ne[1] == 1408) ||
++              ((src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_Q4_0) &&
++               src0->ne[0] == 704 && src0->ne[1] == 2816))) return false;
++    int experts[8], n_active = 0;
++    for (int e = 0; e < 128; ++e) {
++        if (counts[e] == 0) continue;
++        if (counts[e] != 1 || n_active == 8) return false;
++        experts[n_active++] = e;
++    }
++    if (n_active != 8) return false;
++    const int64_t nr0 = src0->ne[1];
++    const int chunks = (int)((nr0 + 63)/64);
++    const int64_t rows_per_chunk = (nr0 + chunks - 1)/chunks;
++    const void * wdata = src1->type == vec_dot_type ? src1->data : params->wdata;
++    const size_t row_size = ggml_row_size(vec_dot_type, src1->ne[0]);
++    // next already initialized to nth by existing loop before barrier.
++    for (int task = params->ith; task < chunks*n_active;
++         task = atomic_fetch_add_explicit(next, 1, memory_order_relaxed)) {
++        const int expert = experts[task / chunks];
++        const int64_t begin = rows_per_chunk * (task % chunks);
++        const int64_t end = MIN(begin + rows_per_chunk, nr0);
++        const char * weight = (const char *)src0->data + expert * src0->nb[2];
++        ggml_compute_forward_mul_mat_id_one_chunk(dst, src0, src1, ids, expert,
++            begin, end, 0, 1, weight, matrix_rows, row_size, src1_cont, wdata);
++    }
++    if (params->ith == 0) atomic_fetch_add(&mobilemoe_flat_ops, 1);
++    return true;
++}
++
+ static void ggml_compute_forward_mul_mat_id(
+         const struct ggml_compute_params * params,
+               struct ggml_tensor * dst) {
+@@ -1635,6 +1684,9 @@
+ 
+     ggml_barrier(params->threadpool);
+ 
++    if (mobilemoe_flat_expert_queue(params, dst, src0, src1, ids, matrix_row_counts,
++            matrix_rows, (atomic_int *)atomic_current_chunk, src1_cont, vec_dot_type)) return;
++
+     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+         const int64_t cne1 = matrix_row_counts[cur_a];
+ 

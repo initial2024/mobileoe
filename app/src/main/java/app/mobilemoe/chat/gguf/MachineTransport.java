@@ -22,15 +22,16 @@ public final class MachineTransport implements AutoCloseable {
   public final String answer,thinking;
   public final int prompt,cache,generated,dropped,priorCommon,priorTokens,totalPrompt,draft,accepted;
   public final boolean truncated;
+  public final String profileSummary;public final int flatOps;
   public final double prefill,decode;
-  Result(String answer,String thinking,int prompt,int cache,int generated,int dropped,int priorCommon,int priorTokens,int totalPrompt,int draft,int accepted,boolean truncated,double prefill,double decode){
-   this.answer=answer;this.thinking=thinking;this.prompt=prompt;this.cache=cache;this.generated=generated;this.dropped=dropped;this.priorCommon=priorCommon;this.priorTokens=priorTokens;this.totalPrompt=totalPrompt;this.draft=draft;this.accepted=accepted;this.truncated=truncated;this.prefill=prefill;this.decode=decode;
+  Result(String answer,String thinking,int prompt,int cache,int generated,int dropped,int priorCommon,int priorTokens,int totalPrompt,int draft,int accepted,boolean truncated,double prefill,double decode,String profileSummary,int flatOps){
+   this.answer=answer;this.thinking=thinking;this.prompt=prompt;this.cache=cache;this.generated=generated;this.dropped=dropped;this.priorCommon=priorCommon;this.priorTokens=priorTokens;this.totalPrompt=totalPrompt;this.draft=draft;this.accepted=accepted;this.truncated=truncated;this.prefill=prefill;this.decode=decode;this.profileSummary=profileSummary;this.flatOps=flatOps;
   }
  }
  private static final int MAX_FRAME=65536, MAX_TEXT=16384;
  private static final String PREFIX="MMOE_JSON ";
  private final Process child; private final Guard guard;
- private final int context;
+ private final int context;private final boolean expectedProfile,expectedFlat;
  private final BlockingQueue<String> queue=new ArrayBlockingQueue<>(256);
  private final ScheduledExecutorService watchdog=Executors.newSingleThreadScheduledExecutor(r->{Thread t=new Thread(r,"mm-machine-guard");t.setDaemon(true);return t;});
  private volatile boolean closed,ready,active;
@@ -41,9 +42,11 @@ public final class MachineTransport implements AutoCloseable {
  private final Thread reader,err;
  private static final String EOF="\u0000";
  public MachineTransport(Process p,int ctx,Guard g,long readyMs)throws IOException {this(p,ctx,g,readyMs,false);}
- public MachineTransport(Process p,int ctx,Guard g,long readyMs,boolean expectedFused)throws IOException {
+ public MachineTransport(Process p,int ctx,Guard g,long readyMs,boolean expectedFused)throws IOException {this(p,ctx,g,readyMs,expectedFused,false);}
+ public MachineTransport(Process p,int ctx,Guard g,long readyMs,boolean expectedFused,boolean expectedProfile)throws IOException {this(p,ctx,g,readyMs,expectedFused,expectedProfile,false);}
+ public MachineTransport(Process p,int ctx,Guard g,long readyMs,boolean expectedFused,boolean expectedProfile,boolean expectedFlat)throws IOException {
   if(p==null||g==null||!RunProfile.contextAllowed(ctx)||readyMs<=0||readyMs>180000)throw new IOException("configuration");
-  child=p;context=ctx;guard=g;out=p.getOutputStream();active=true;
+  child=p;context=ctx;this.expectedProfile=expectedProfile;this.expectedFlat=expectedFlat;guard=g;out=p.getOutputStream();active=true;
   reader=new Thread(()->readLoop(p.getInputStream()),"mm-machine-stdout");reader.setDaemon(true);reader.start();
   err=new Thread(()->{try(InputStream in=p.getErrorStream()){byte[] b=new byte[4096];while(in.read(b)!=-1){}}catch(IOException ignored){}},"mm-machine-stderr");err.setDaemon(true);err.start();
   watchdog.scheduleWithFixedDelay(()->{
@@ -53,8 +56,8 @@ public final class MachineTransport implements AutoCloseable {
   },0,200,TimeUnit.MILLISECONDS);
   try{
    Map<String,String> r=read(deadline(readyMs));
-   exact(r,"kind","context","iq2_fused");
-   if(!"ready".equals(str(r,"kind"))||number(r,"context")!=ctx||number(r,"iq2_fused")!=(expectedFused?1:0))throw new IOException("handshake or IQ2 path unsupported");
+   exact(r,"kind","context","iq2_fused","profile_active","flat_configured");
+   if(!"ready".equals(str(r,"kind"))||number(r,"context")!=ctx||number(r,"iq2_fused")!=(expectedFused?1:0)||bool(r,"profile_active")!=expectedProfile||bool(r,"flat_configured")!=expectedFlat)throw new IOException("handshake or IQ2 path unsupported");
    ready=true;idleSince=System.nanoTime();active=false;
   }catch(IOException|RuntimeException e){close();throw new IOException("worker failed to become ready",e);}
  }
@@ -103,6 +106,21 @@ public final class MachineTransport implements AutoCloseable {
  private static void exact(Map<String,String> m,String... keys)throws IOException{if(!m.keySet().equals(new HashSet<>(Arrays.asList(keys))))throw new IOException("schema");}
  private static String str(Map<String,String> m,String k)throws IOException{String v=m.get(k);if(v==null||!v.startsWith("\""))throw new IOException("string");return v.substring(1,v.length()-1);}
  private static int number(Map<String,String> m,String k)throws IOException{try{int v=Integer.parseInt(m.get(k));if(v<0)throw new NumberFormatException();return v;}catch(RuntimeException e){throw new IOException("integer",e);}}
+ private static String parseProfile(Map<String,String> r)throws IOException{
+  exact(r,"kind","id","graphs","limited","wall_us","iq2_us","down_us","other_moe_us","dense_attn_us","fused_us","other_us","iq2_n","down_n","other_moe_n","dense_attn_n","fused_n","other_n");
+  int graphs=number(r,"graphs");boolean limited=bool(r,"limited");
+  if(graphs<1||graphs>256||(limited&&graphs!=256))throw new IOException("profile graph count");
+  long wall=profileLong(r,"wall_us"),sum=0;StringBuilder b=new StringBuilder("原生算子采样 "+graphs+" 图"+(limited?"（达到采集上限，非全程）":"")+" · "+wall/1000+" ms");
+  String[] names={"IQ2","IQ4/Q4","其他MoE","矩阵/注意力","融合","其他"};
+  String[] keys={"iq2","down","other_moe","dense_attn","fused","other"};
+  for(int i=0;i<keys.length;i++){long us=profileLong(r,keys[i]+"_us");int n=number(r,keys[i]+"_n");sum+=us;
+   if(n>100000000||(n==0&&us!=0))throw new IOException("profile count");
+   b.append(" · ").append(names[i]).append(" ").append(us/1000).append("ms/").append(n);
+  }
+  if(wall==0||sum>wall)throw new IOException("profile time bounds");
+  return b.toString();
+ }
+ private static long profileLong(Map<String,String> m,String k)throws IOException{try{long v=Long.parseLong(m.get(k));if(v<0||v>1000000000000L)throw new NumberFormatException();return v;}catch(RuntimeException e){throw new IOException("profile integer",e);}}
  private static double decimal(Map<String,String> m,String k)throws IOException{try{double v=Double.parseDouble(m.get(k));if(!Double.isFinite(v)||v<0)throw new NumberFormatException();return v;}catch(RuntimeException e){throw new IOException("decimal",e);}}
  private static boolean bool(Map<String,String> m,String k)throws IOException{String v=m.get(k);if("true".equals(v))return true;if("false".equals(v))return false;throw new IOException("boolean");}
  private static String quote(String s)throws IOException{
@@ -152,7 +170,7 @@ public final class MachineTransport implements AutoCloseable {
   active=true;
   try{
    guard.check();out.write(data);out.flush();
-   int prompt=-1,dropped=-1,common=-1,prior=-1; Utf8 answer=new Utf8(),thought=new Utf8();
+   String profileSummary=null;int prompt=-1,dropped=-1,common=-1,prior=-1; Utf8 answer=new Utf8(),thought=new Utf8();
    for(;;){
     Map<String,String> r=read(end);String kind=str(r,"kind");
     if("fatal".equals(kind)||"error".equals(kind))throw new IOException("native rejected request");
@@ -163,15 +181,19 @@ public final class MachineTransport implements AutoCloseable {
      prompt=number(r,"prompt_tokens");dropped=number(r,"dropped_pairs");common=number(r,"prior_prompt_common");prior=number(r,"prior_prompt_tokens");if(common>prompt||common>prior||prior>context)throw new IOException("prefix receipt");
      if(prompt>context-tokens-2||dropped>32)throw new IOException("context overflow");
     }else if("delta".equals(kind)){
-     exact(r,"kind","id","channel","hex");if(prompt<0)throw new IOException("missing plan");
+     exact(r,"kind","id","channel","hex");if(prompt<0||profileSummary!=null)throw new IOException("missing plan or late delta");
      String ch=str(r,"channel");Utf8 u="answer".equals(ch)?answer:"thinking".equals(ch)?thought:null;
      if(u==null)throw new IOException("channel");String part=u.add(str(r,"hex"),false);if(!part.isEmpty())sink.delta(ch,part);
+    }else if("profile".equals(kind)){
+     if(!expectedProfile||profileSummary!=null||prompt<0)throw new IOException("unexpected profile");
+     profileSummary=parseProfile(r);
     }else if("done".equals(kind)){
-     exact(r,"kind","id","truncated","prompt_n","cache_n","generated_n","prefill_tps","decode_tps","draft_n","draft_accepted");
-     if(prompt<0)throw new IOException("missing plan");answer.add("",true);thought.add("",true);
+     exact(r,"kind","id","truncated","prompt_n","cache_n","generated_n","prefill_tps","decode_tps","draft_n","draft_accepted","flat_ops");
+     if(prompt<0||expectedProfile!=(profileSummary!=null))throw new IOException("missing plan or profile");answer.add("",true);thought.add("",true);
      int gen=number(r,"generated_n"),cached=number(r,"cache_n"),eval=number(r,"prompt_n");
+     int flatOps=number(r,"flat_ops");if(flatOps>100000000||(!expectedFlat&&flatOps!=0))throw new IOException("flat operation receipt");
      if(answer.text.length()==0||gen>tokens||cached>context||eval>context||number(r,"draft_accepted")>number(r,"draft_n"))throw new IOException("invalid receipt");
-     return new Result(answer.text.toString(),thought.text.toString(),eval,cached,gen,dropped,common,prior,prompt,number(r,"draft_n"),number(r,"draft_accepted"),bool(r,"truncated"),decimal(r,"prefill_tps"),decimal(r,"decode_tps"));
+     return new Result(answer.text.toString(),thought.text.toString(),eval,cached,gen,dropped,common,prior,prompt,number(r,"draft_n"),number(r,"draft_accepted"),bool(r,"truncated"),decimal(r,"prefill_tps"),decimal(r,"decode_tps"),profileSummary,flatOps);
     }else throw new IOException("unknown kind");
    }
   }catch(IOException|RuntimeException e){close();throw new IOException("request stopped; session discarded",e);}

@@ -29,6 +29,35 @@ public class MachineTest {
   }
   try(MachineTransport t=new MachineTransport(process("fused"),512,()->{},3000,true)){check(t.alive());}
   reject(()->new MachineTransport(process("ok"),512,()->{},3000,true));
+  check(!new RunProfile(6,128,false,false).profiling);
+  check(new RunProfile(6,128,false,false,false,true,true).profiling);
+  try(MachineTransport t=new MachineTransport(process("profileok"),512,()->{},3000,false,true)){
+   MachineTransport.Result first=t.request(Collections.emptyList(),question,64,3000,(c,v)->{});
+   check(first.profileSummary.contains("IQ2 3ms/2"));check(first.profileSummary.contains("2 图"));check(t.alive());
+  }
+  try(MachineTransport t=new MachineTransport(process("profilelimited"),512,()->{},3000,false,true)){
+   check(t.request(Collections.emptyList(),question,64,3000,(c,v)->{}).profileSummary.contains("非全程"));
+  }
+  reject(()->new MachineTransport(process("ok"),512,()->{},3000,false,true));
+  reject(()->new MachineTransport(process("profileok"),512,()->{},3000,false,false));
+  for(String mode:Arrays.asList("profilemissing","profilebad")){
+   try(MachineTransport t=new MachineTransport(process(mode),512,()->{},3000,false,true)){
+    reject(()->t.request(Collections.emptyList(),question,64,3000,(c,v)->{}));check(t.awaitStopped(3000));
+   }
+  }
+  check(!new RunProfile(6,128,false,false).flat);
+  check(new RunProfile(6,128,false,false,false,false,true,true).flat);
+  try{new RunProfile(6,128,false,false,true,false,false,true);throw new AssertionError("flat+lookup accepted");}catch(IllegalArgumentException expected){count++;}
+  try{new RunProfile(6,128,false,false,false,true,false,true);throw new AssertionError("flat+fusion accepted");}catch(IllegalArgumentException expected){count++;}
+  for(String mode:Arrays.asList("flatactive","flatfallback")){
+   try(MachineTransport t=new MachineTransport(process(mode),512,()->{},3000,false,false,true)){
+    check(t.request(Collections.emptyList(),question,64,3000,(c,v)->{}).flatOps==(mode.equals("flatactive")?5:0));check(t.alive());
+   }
+  }
+  reject(()->new MachineTransport(process("ok"),512,()->{},3000,false,false,true));
+  try(MachineTransport t=new MachineTransport(process("wrongflat"),512,()->{},3000)){
+   reject(()->t.request(Collections.emptyList(),question,64,3000,(c,v)->{}));check(t.awaitStopped(3000));
+  }
   for(String mode:Arrays.asList("wrong","invalid")){
    try(MachineTransport t=new MachineTransport(process(mode),512,()->{},3000)){
     reject(()->t.request(Collections.emptyList(),question,64,3000,(c,s)->{}));

@@ -2,7 +2,7 @@
 set -euo pipefail
 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 test "$GITHUB_REPOSITORY" = initial2024/mobileoe
-test "$GITHUB_REF_NAME" = experiment/mobilemoe-v2-research23-20261225
+test "$GITHUB_REF_NAME" = experiment/mobilemoe-v2-research24-20261225
 test "$GITHUB_RUN_ATTEMPT" = 1
 test -n "$GH_TOKEN"
 sdk="${ANDROID_HOME:?missing SDK}"
@@ -46,7 +46,7 @@ for d in vendor ggml; do
 done
 # Original optional Pyodide asset fetch omitted; no network Python/model data. Only Java/Gradle dependencies.
 gradle :app:testDebugUnitTest :app:assembleRelease --console=plain --no-daemon \
- -Pmoe.versionCode=3 -Pmoe.versionName=2.3.0-research.1
+ -Pmoe.versionCode=4 -Pmoe.versionName=2.4.0-research.1
 shopt -s nullglob
 apks=(app/build/outputs/apk/release/*-unsigned.apk)
 test "${#apks[@]}" = 1
@@ -56,7 +56,7 @@ python3 tools/ci/session/verify-apk.py apk "$unsigned" "$bt/aapt" | tee "$out/VE
 cat "$out/SESSION-TESTS.txt" >> "$out/VERIFY.txt"
 tail -5 "$out/NATIVE-BUILD.txt" >> "$out/VERIFY.txt"
 sha256sum "$unsigned" | tee -a "$out/VERIFY.txt"
-apk="$out/MobileMoEChat-V2.3-research-unsigned-arm64.apk"
+apk="$out/MobileMoEChat-V2.4-research-unsigned-arm64.apk"
 "$bt/zipalign" -P 16 -f 4 "$unsigned" "$apk"
 "$bt/zipalign" -c -P 16 -v 4 "$apk" | tail -3 | tee -a "$out/VERIFY.txt"
 python3 tools/ci/session/verify-apk.py apk "$apk" "$bt/aapt" | tee -a "$out/VERIFY.txt"
@@ -66,4 +66,5 @@ fi
 grep -Fq 'PASS actual ARM64 compiled quant object contains SDOT and fused-active symbol' "$out/NATIVE-BUILD.txt"
 echo 'PASS actual ARM64 compiled quant object contains SDOT and fused-active symbol' | tee -a "$out/VERIFY.txt"
 printf 'source_commit=%s\nowner_signing_required=true\nno_ci_signing_key=true\nreal_device_app_test=NOT_RUN\n' "$GITHUB_SHA" >> "$out/VERIFY.txt"
-(cd "$out" && sha256sum MobileMoEChat-V2.3-research-unsigned-arm64.apk VERIFY.txt > SHA256SUMS)
+install -m 755 "$tmp/machine/mobilemoe-flat-selftest" "$out/mobilemoe-flat-selftest-arm64"
+(cd "$out" && sha256sum MobileMoEChat-V2.4-research-unsigned-arm64.apk mobilemoe-flat-selftest-arm64 VERIFY.txt > SHA256SUMS)

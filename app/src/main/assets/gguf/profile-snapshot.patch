@@ -1,0 +1,78 @@
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3018,3 +3018,20 @@
++// Only one opted-in machine request at a time. Never collect input data.
++static atomic_bool mobilemoe_profile_active;
++static atomic_uint mobilemoe_profile_graphs;
++static atomic_uint_fast64_t mobilemoe_profile_totals[13];
++void mobilemoe_profile_begin(int enabled);
++void mobilemoe_profile_end(uint64_t out[14]);
++void mobilemoe_profile_begin(int enabled) {
++    atomic_store(&mobilemoe_profile_active, false);
++    atomic_store(&mobilemoe_profile_graphs, 0);
++    for (int i = 0; i < 13; ++i) atomic_store(&mobilemoe_profile_totals[i], 0);
++    atomic_store(&mobilemoe_profile_active, enabled != 0);
++}
++void mobilemoe_profile_end(uint64_t out[14]) {
++    atomic_store(&mobilemoe_profile_active, false);
++    for (int i = 0; i < 13; ++i) out[i] = atomic_load(&mobilemoe_profile_totals[i]);
++    out[13] = atomic_load(&mobilemoe_profile_graphs);
++}
+ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
+     struct ggml_threadpool    * tp    = state->threadpool;
+@@ -3043,6 +3060,14 @@
+     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
+ #endif
+ 
++    // Opt-in bounded profiling: worker 0 wall time (includes normal node barrier).
++    // No tensor names, values, prompts or token IDs. Fused nodes separate.
++    const bool profiling = state->ith == 0 && atomic_load(&mobilemoe_profile_active) &&
++        atomic_fetch_add_explicit(&mobilemoe_profile_graphs, 1, memory_order_relaxed) < 256;
++    uint64_t profile_us[6] = {0};
++    unsigned profile_count[6] = {0};
++    const uint64_t profile_start = profiling ? ggml_time_us() : 0;
++
+     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
+         struct ggml_tensor * node = cgraph->nodes[node_n];
+ 
+@@ -3057,6 +3082,7 @@
+ 
+         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
+         // Try fused ops, fall back to normal compute
++        const uint64_t profile_node_start = profiling ? ggml_time_us() : 0;
+         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+         if (n_fused > 0) {
+             node_n += n_fused;
+@@ -3073,6 +3099,17 @@
+         if (node_n + 1 < cgraph->n_nodes) {
+             ggml_barrier(state->threadpool);
+         }
++        if (profiling) {
++            unsigned kind = 5;
++            if (n_fused > 0) kind = 4;
++            else if (node->op == GGML_OP_MUL_MAT_ID) {
++                const enum ggml_type type = node->src[0]->type;
++                kind = type == GGML_TYPE_IQ2_XXS ? 0 :
++                    (type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_0 ? 1 : 2);
++            } else if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_FLASH_ATTN_EXT) kind = 3;
++            profile_us[kind] += ggml_time_us() - profile_node_start;
++            ++profile_count[kind];
++        }
+     }
+ 
+ #ifdef GGML_USE_OPENMP
+@@ -3082,6 +3119,13 @@
+ #endif
+ 
+     ggml_barrier(state->threadpool);
++    if (profiling) {
++        atomic_fetch_add(&mobilemoe_profile_totals[0], ggml_time_us() - profile_start);
++        for (int i = 0; i < 6; ++i) {
++            atomic_fetch_add(&mobilemoe_profile_totals[1+i], profile_us[i]);
++            atomic_fetch_add(&mobilemoe_profile_totals[7+i], profile_count[i]);
++        }
++    }
+ 
+ #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
+     ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
