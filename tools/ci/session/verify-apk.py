@@ -38,14 +38,15 @@ def apk(path,aapt):
         assert any(n.startswith('classes') and n.endswith('.dex') for n in names)
         dex=b''.join(z.read(n) for n in names if re.fullmatch(r'classes(?:[0-9]+)?\.dex',n))
         assert all(mark in dex for mark in [b'--swa-full',b'prior_prompt_common',b'prior_prompt_tokens',b'UserBubble',b'AssistantBubble',b'MOBILEMOE_IQ2_FUSED',b'iq2_fused',b'ngram-simple',b'setText',b'gguf-catalog-v1',b'gguf_profile_v1_',b'gguf-conversation-v1-',b'local-home',b'Reply with exactly the digit 1'])
-        print('PASS compiled DEX full-SWA guard, raw prefix receipts and separate bubble markers')
+        assert all(mark.encode('utf-8') in dex for mark in ['ResearchPanel','完成 · 自动保存','短推理验证','查看详情 / 性能数据'])
+        print('PASS compiled DEX full-SWA guard, raw prefix, bubble and responsive panel markers')
         assert all(n.startswith('lib/arm64-v8a/') for n in names if n.startswith('lib/') and n.endswith('.so'))
         assert not any(n.lower().endswith(('.gguf','.pte','.ptd','.safetensors')) for n in names)
         for name,digest,size in [('libllama_main.so',PTE,8835232),('libllama_gguf.so',GGUF,8163600)]:
             b=z.read('lib/arm64-v8a/'+name);assert len(b)==size and sha(b)==digest;elf(b)
             print('PASS',name,size,digest,'AArch64 PIE 16KiB Bionic')
         receipt=z.read('assets/gguf/MACHINE_SHA256').decode('ascii').strip()
-        assert re.fullmatch('[0-9a-f]{64}',receipt)
+        assert receipt=='2e3510759d23300dfeabefdd80eaeef28313ec9c749de24ae960ba8a35d5a941'
         machine=z.read('lib/arm64-v8a/libllama_machine.so')
         assert 1_000_000<len(machine)<25_000_000 and sha(machine)==receipt
         assert receipt==pathlib.Path('app/src/main/assets/gguf/MACHINE_SHA256').read_text().strip()
@@ -63,7 +64,7 @@ def apk(path,aapt):
             assert 'assets/gguf/'+n in names,n
     badging=subprocess.check_output([aapt,'dump','badging',path],text=True)
     assert "package: name='app.mobilemoe.chat.v2research'" in badging,badging[:2000]
-    assert "versionCode='6'" in badging and "versionName='2.6.0-research.1'" in badging
+    assert "versionCode='7'" in badging and "versionName='2.7.0-research.1'" in badging
     assert "native-code: 'arm64-v8a'" in badging
     perms=subprocess.check_output([aapt,'dump','permissions',path],text=True)
     assert 'android.permission.INTERNET' not in perms and 'android.permission.RECORD_AUDIO' not in perms,perms
