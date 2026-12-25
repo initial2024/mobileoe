@@ -1,0 +1,53 @@
+name: MobileMoE MTP ARM64 diagnostic (one free build)
+on:
+  push:
+    branches: ['experiment/mobilemoe-mtp-diagnostic-20261225']
+    paths: ['.github/workflows/mobilemoe-mtp-diagnostic.yml','tools/ci/mtp/**']
+permissions:
+  contents: read
+concurrency:
+  group: mobilemoe-mtp-diagnostic-once
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.run_attempt == 1 && github.repository == 'initial2024/mobileoe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Verify source, synthetic admission, and build native diagnostic
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_NAME" = experiment/mobilemoe-mtp-diagnostic-20261225
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          tmp=$(mktemp -d)
+          mkdir -p ci-out
+          javac -d "$tmp/java" tools/ci/mtp/GgufMtpDraft.java tools/ci/mtp/MtpDraftTest.java
+          java -cp "$tmp/java" app.mobilemoe.chat.gguf.MtpDraftTest | tee ci-out/VERIFY.txt
+          python3 tools/ci/mtp/diagnose.py --selftest | tee -a ci-out/VERIFY.txt
+          git clone --depth 1 --branch b9590 https://github.com/ggml-org/llama.cpp.git "$tmp/upstream"
+          test "$(git -C "$tmp/upstream" rev-parse HEAD)" = d2462f8f7ac6d80070a587ffebf6cd73730f4280
+          bash tools/ci/mtp/build.sh "$tmp/upstream" "$tmp/build" > "$tmp/native-build.log" 2>&1 || { tail -100 "$tmp/native-build.log"; exit 1; }
+          tail -8 "$tmp/native-build.log" | tee -a ci-out/VERIFY.txt
+          install -m 755 "$tmp/build/libllama_machine.so" ci-out/mobilemoe-mtp-arm64
+          cp tools/ci/mtp/diagnose.py ci-out/diagnose.py
+          cp "$tmp/build/LICENSE-upstream" ci-out/LICENSE-upstream
+          for d in vendor ggml; do if test -d "$tmp/build/$d"; then cp -a "$tmp/build/$d" ci-out/; fi; done
+          printf 'source_commit=%s\nupstream=d2462f8f7ac6d80070a587ffebf6cd73730f4280\nreal_device_inference=NOT_RUN\n' "$GITHUB_SHA" >> ci-out/VERIFY.txt
+          cd ci-out
+          sha256sum mobilemoe-mtp-arm64 diagnose.py VERIFY.txt LICENSE-upstream > SHA256SUMS
+          test "$(stat -c%s mobilemoe-mtp-arm64)" -lt 30000000
+      - name: Deliver isolated model-free runner
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: MobileMoE-MTP-ARM64-diagnostic
+          path: ci-out/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 6
