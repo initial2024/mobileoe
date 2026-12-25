@@ -1,0 +1,636 @@
+--- a/ggml/src/ggml-cpu/arch/arm/quants.c
++++ b/ggml/src/ggml-cpu/arch/arm/quants.c
+@@ -7,6 +7,7 @@
+ 
+ #include "../../quants.h"
+ #include "../../ggml-cpu-impl.h"
++#include "../../mobilemoe-experiment.h"
+ 
+ #include <math.h>
+ #include <string.h>
+@@ -14,6 +15,16 @@
+ #include <float.h>
+ #include <stdlib.h> // for qsort
+ #include <stdio.h>  // for GGML_ASSERT
++
++#if defined(__ANDROID__) && defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
++#include <stdatomic.h>
++#include <sys/auxv.h>
++#if defined(__has_include)
++#if __has_include(<asm/hwcap.h>)
++#include <asm/hwcap.h>
++#endif
++#endif
++#endif
+ 
+ #define GROUP_MAX_EPS 1e-15f
+ #define GROUP_MAX_EPS_IQ3_XXS 1e-8f
+@@ -3557,10 +3568,26 @@
+ // Experimental exact signed-grid fusion. Off unless explicitly enabled at process startup.
+ #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+ static int mobilemoe_iq2_enabled;
++#if defined(__ANDROID__)
++static int mobilemoe_iq2_mr4_enabled;
++static atomic_uint_fast64_t mobilemoe_iq2_mr4_groups;
++static int mobilemoe_mr4_hw(void) {
++#if defined(HWCAP_ASIMDDP) && defined(AT_HWCAP)
++    return (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
++#else
++    return 0;
++#endif
++}
++#endif
+ _Alignas(64) static int8_t mobilemoe_iq2_signed[256][128][8];
+ __attribute__((constructor)) static void mobilemoe_iq2_init(void) {
+-    const char * opt = getenv("MOBILEMOE_IQ2_FUSED");
+-    if (!opt || strcmp(opt, "1") != 0) return;
++    const enum mm_experiment_mode mode=mm_experiment_mode_get();
++    if (mode != MM_EXP_FUSED) {
++#if defined(__ANDROID__)
++        mobilemoe_iq2_mr4_enabled = mode == MM_EXP_MR4 && mobilemoe_mr4_hw();
++#endif
++        return;
++    }
+     for (unsigned g = 0; g < 256; ++g)
+         for (unsigned s = 0; s < 128; ++s)
+             for (unsigned j = 0; j < 8; ++j)
+@@ -3616,15 +3643,89 @@
+ int mobilemoe_iq2_fused_active(void);
+ int mobilemoe_iq2_fused_active(void) {
+ #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+-    return mobilemoe_iq2_enabled;
++    return mobilemoe_iq2_enabled && mm_experiment_mode_get()==MM_EXP_FUSED;
+ #else
+     return 0;
+ #endif
+ }
+ 
++int mobilemoe_iq2_mr4_active(void);
++int mobilemoe_iq2_mr4_active(void) {
++#if defined(__ANDROID__) && defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
++    return mobilemoe_iq2_mr4_enabled && mm_experiment_mode_get()==MM_EXP_MR4;
++#else
++    return 0;
++#endif
++}
++void mobilemoe_iq2_mr4_reset(void);
++void mobilemoe_iq2_mr4_reset(void) {
++#if defined(__ANDROID__) && defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
++    atomic_store_explicit(&mobilemoe_iq2_mr4_groups, 0, memory_order_relaxed);
++#endif
++}
++void mobilemoe_iq2_mr4_record(uint64_t groups);
++void mobilemoe_iq2_mr4_record(uint64_t groups) {
++#if defined(__ANDROID__) && defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
++    if (groups) atomic_fetch_add_explicit(&mobilemoe_iq2_mr4_groups, groups, memory_order_relaxed);
++#else
++    UNUSED(groups);
++#endif
++}
++uint64_t mobilemoe_iq2_mr4_count(void);
++uint64_t mobilemoe_iq2_mr4_count(void) {
++#if defined(__ANDROID__) && defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
++    return atomic_load_explicit(&mobilemoe_iq2_mr4_groups, memory_order_relaxed);
++#else
++    return 0;
++#endif
++}
++#if defined(__ANDROID__) && defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
++// Independent, exact baseline ARM arithmetic: 4 output rows share Q8 loads only.
++// Preserve each row's two FP32 accumulation chains, not the external proposal's
++// integer regrouping (real-number equivalent but not universally bit-identical).
++void ggml_vec_dot_iq2_xxs_q8_K_mr4(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy);
++void ggml_vec_dot_iq2_xxs_q8_K_mr4(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy) {
++    assert(n > 0 && n % QK_K == 0);
++    const uint8_t *x = vx;
++    const block_q8_K * GGML_RESTRICT y = vy;
++    float sum[4] = {0};
++    for (int i = 0; i < n/QK_K; ++i) {
++        float even[4] = {0}, odd[4] = {0};
++        const size_t off = (size_t)i * sizeof(block_iq2_xxs);
++        const uint8_t *q2[4] = {x+off+sizeof(ggml_fp16_t),x+bx+off+sizeof(ggml_fp16_t),x+2*bx+off+sizeof(ggml_fp16_t),x+3*bx+off+sizeof(ggml_fp16_t)};
++        const int8_t *q8 = y[i].qs;
++        for (int ib32 = 0; ib32 < QK_K/32; ib32 += 2) {
++            const ggml_int8x16x4_t q8b = ggml_vld1q_s8_x4(q8); q8 += 64;
++            for (int r=0;r<4;++r) {
++                uint32_t aux32[4];const uint8_t *aux8=(const uint8_t *)aux32;
++                memcpy(aux32,q2[r],sizeof(aux32));q2[r]+=sizeof(aux32);
++                const int8x16_t u0=vcombine_s8(vld1_s8((const void *)(iq2xxs_grid+aux8[0])),vld1_s8((const void *)(iq2xxs_grid+aux8[1])));
++                const int8x16_t u1=vcombine_s8(vld1_s8((const void *)(iq2xxs_grid+aux8[2])),vld1_s8((const void *)(iq2xxs_grid+aux8[3])));
++                const int8x16_t u2=vcombine_s8(vld1_s8((const void *)(iq2xxs_grid+aux8[8])),vld1_s8((const void *)(iq2xxs_grid+aux8[9])));
++                const int8x16_t u3=vcombine_s8(vld1_s8((const void *)(iq2xxs_grid+aux8[10])),vld1_s8((const void *)(iq2xxs_grid+aux8[11])));
++                const int8x16_t sg0=vcombine_s8(vld1_s8((const void *)(keven_signs_q2xs+8*((aux32[1]>>0)&127))),vld1_s8((const void *)(keven_signs_q2xs+8*((aux32[1]>>7)&127))));
++                const int8x16_t sg1=vcombine_s8(vld1_s8((const void *)(keven_signs_q2xs+8*((aux32[1]>>14)&127))),vld1_s8((const void *)(keven_signs_q2xs+8*((aux32[1]>>21)&127))));
++                const int8x16_t sg2=vcombine_s8(vld1_s8((const void *)(keven_signs_q2xs+8*((aux32[3]>>0)&127))),vld1_s8((const void *)(keven_signs_q2xs+8*((aux32[3]>>7)&127))));
++                const int8x16_t sg3=vcombine_s8(vld1_s8((const void *)(keven_signs_q2xs+8*((aux32[3]>>14)&127))),vld1_s8((const void *)(keven_signs_q2xs+8*((aux32[3]>>21)&127))));
++                const int32x4_t p1=ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0),vmulq_s8(u0,sg0),q8b.val[0]),vmulq_s8(u1,sg1),q8b.val[1]);
++                const int32x4_t p2=ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0),vmulq_s8(u2,sg2),q8b.val[2]),vmulq_s8(u3,sg3),q8b.val[3]);
++                even[r] += vaddvq_s32(p1) * (0.5f + (aux32[1] >> 28));
++                odd[r]  += vaddvq_s32(p2) * (0.5f + (aux32[3] >> 28));
++            }
++        }
++        for (int r=0;r<4;++r) {
++            ggml_fp16_t d0;memcpy(&d0,x+(size_t)r*bx+off,sizeof(d0));
++            const float d=GGML_CPU_FP16_TO_FP32(d0)*y[i].d;
++            sum[r]+=d*(even[r]+odd[r]);
++        }
++    }
++    for (int r=0;r<4;++r) s[r]=0.25f*sum[r];
++}
++#endif
++
+ void ggml_vec_dot_iq2_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+ #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+-    if (mobilemoe_iq2_enabled) {
++    if (mobilemoe_iq2_enabled && mm_experiment_mode_get()==MM_EXP_FUSED) {
+         mobilemoe_iq2_fused_dot(n, s, bs, vx, bx, vy, by, nrc);
+         return;
+     }
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -9,6 +9,7 @@
+ #include "mobilemoe-prefetch.h"
+ #endif
+ #include "ggml-impl.h"
++#include "mobilemoe-experiment.h"
+ #include "quants.h"
+ #include "ggml-threading.h"
+ #include "unary-ops.h"
+@@ -1155,6 +1156,28 @@
+ 
+ // ggml_compute_forward_mul_mat
+ 
++#if defined(__ANDROID__) && defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
++extern int mobilemoe_iq2_mr4_active(void);
++extern void mobilemoe_iq2_mr4_record(uint64_t groups);
++extern void ggml_vec_dot_iq2_xxs_q8_K_mr4(int n,float * GGML_RESTRICT s,const void * GGML_RESTRICT vx,size_t bx,const void * GGML_RESTRICT vy);
++#endif
++static bool mobilemoe_mr4_eligible(const struct ggml_compute_params *params,const struct ggml_tensor *src0) {
++#if defined(__ANDROID__) && defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
++    return !params->use_ref && src0->type == GGML_TYPE_IQ2_XXS && mobilemoe_iq2_mr4_active() &&
++        src0->ne[0]>0 && src0->ne[0]<=INT_MAX && src0->ne[0]%ggml_blck_size(src0->type)==0 &&
++        src0->nb[1]>=ggml_row_size(src0->type,src0->ne[0]) && src0->nb[1]%2==0;
++#else
++    GGML_UNUSED(params);GGML_UNUSED(src0);return false;
++#endif
++}
++static void mobilemoe_mr4_record_groups(uint64_t groups) {
++#if defined(__ANDROID__) && defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
++    if (groups) mobilemoe_iq2_mr4_record(groups);
++#else
++    GGML_UNUSED(groups);
++#endif
++}
++
+ static void ggml_compute_forward_mul_mat_one_chunk(
+     const struct ggml_compute_params * params,
+     struct ggml_tensor * dst,
+@@ -1163,7 +1186,9 @@
+     const int64_t ir0_start,
+     const int64_t ir0_end,
+     const int64_t ir1_start,
+-    const int64_t ir1_end) {
++    const int64_t ir1_end,
++    const bool use_iq2_mr4,
++    uint64_t * mr4_groups) {
+ 
+     const struct ggml_tensor * src0 = dst->src[0];
+     const struct ggml_tensor * src1 = dst->src[1];
+@@ -1233,7 +1258,19 @@
+                 //    vec_dot(ne00, &dst_col[ir0], src0_row + ir0*nb01, src1_col);
+                 //}
+ 
+-                for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ir0 += num_rows_per_vec_dot) {
++                const int64_t end0 = MIN(iir0+blck_0,ir0_end);
++                int64_t ir0=iir0;
++#if defined(__ANDROID__) && defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
++                if (use_iq2_mr4 && num_rows_per_vec_dot==1 && mr4_groups && ((uintptr_t)src1_col%4)==0 && ((uintptr_t)src0_row%2)==0) {
++                    for (;end0-ir0>=4;ir0+=4) {
++                        ggml_vec_dot_iq2_xxs_q8_K_mr4(ne00,&tmp[ir0-iir0],src0_row+ir0*nb01,nb01,src1_col);
++                        ++*mr4_groups;
++                    }
++                }
++#else
++                GGML_UNUSED(use_iq2_mr4);GGML_UNUSED(mr4_groups);
++#endif
++                for (;ir0<end0;ir0+=num_rows_per_vec_dot) {
+                     vec_dot(ne00, &tmp[ir0 - iir0], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
+                 }
+ 
+@@ -1416,6 +1453,8 @@
+ 
+     // The first chunk comes from our thread_id, the rest will get auto-assigned.
+     int current_chunk = ith;
++    const bool use_iq2_mr4=mobilemoe_mr4_eligible(params,src0);
++    uint64_t mr4_groups=0;
+ 
+     while (current_chunk < nchunk0 * nchunk1) {
+         const int64_t ith0 = current_chunk % nchunk0;
+@@ -1435,7 +1474,7 @@
+         if ((nr0 % 2 != 0) || (ne11 % 2 != 0) || ((ir0_end - ir0_start) % 2 != 0) || ((ir1_end - ir1_start) % 2 != 0)) {
+             num_rows_per_vec_dot = 1;
+         }
+-        ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
++        ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end, use_iq2_mr4, &mr4_groups);
+ 
+         if (nth >= nchunk0 * nchunk1) {
+             break;
+@@ -1443,6 +1482,7 @@
+ 
+         current_chunk = atomic_fetch_add_explicit(&params->threadpool->current_chunk, 1, memory_order_relaxed);
+     }
++    mobilemoe_mr4_record_groups(mr4_groups);
+ }
+ 
+ // ggml_compute_forward_mul_mat_id
+@@ -1468,7 +1508,9 @@
+     const struct mmid_row_mapping * matrix_rows,
+     const size_t row_size,
+     const bool src1_cont,
+-    const void * wdata) {
++    const void * wdata,
++    const bool use_iq2_mr4,
++    uint64_t * mr4_groups) {
+ 
+     GGML_TENSOR_BINARY_OP_LOCALS
+ 
+@@ -1507,7 +1549,19 @@
+ 
+                 float * dst_col = (float *) ((char *) dst->data + (i1*nb1 + i2*nb2));
+ 
+-                for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
++                const int64_t end0=MIN(iir0+blck_0,ir0_end);
++                int64_t ir0=iir0;
++#if defined(__ANDROID__) && defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
++                if (use_iq2_mr4 && mr4_groups && ((uintptr_t)src1_col%4)==0 && ((uintptr_t)src0_cur%2)==0) {
++                    for (;end0-ir0>=4;ir0+=4) {
++                        ggml_vec_dot_iq2_xxs_q8_K_mr4(ne00,&tmp[ir0-iir0],src0_cur+ir0*nb01,nb01,src1_col);
++                        ++*mr4_groups;
++                    }
++                }
++#else
++                GGML_UNUSED(use_iq2_mr4);GGML_UNUSED(mr4_groups);
++#endif
++                for (;ir0<end0;++ir0) {
+                     vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
+                 }
+ 
+@@ -1529,10 +1583,7 @@
+ int mobilemoe_flat_enabled(void);
+ void mobilemoe_flat_reset(void);
+ unsigned mobilemoe_flat_count(void);
+-int mobilemoe_flat_enabled(void) {
+-    const char * opt = getenv("MOBILEMOE_FLAT_EXPERTS");
+-    return opt && strcmp(opt, "1") == 0;
+-}
++int mobilemoe_flat_enabled(void) { return mm_experiment_mode_get() == MM_EXP_FLAT; }
+ void mobilemoe_flat_reset(void) { atomic_store(&mobilemoe_flat_ops, 0); }
+ unsigned mobilemoe_flat_count(void) { return atomic_load(&mobilemoe_flat_ops); }
+ // Experimental single-token cross-expert queue, explicitly opt-in; exact original dot kernel.
+@@ -1568,7 +1619,7 @@
+         const int64_t end = MIN(begin + rows_per_chunk, nr0);
+         const char * weight = (const char *)src0->data + expert * src0->nb[2];
+         ggml_compute_forward_mul_mat_id_one_chunk(dst, src0, src1, ids, expert,
+-            begin, end, 0, 1, weight, matrix_rows, row_size, src1_cont, wdata);
++            begin, end, 0, 1, weight, matrix_rows, row_size, src1_cont, wdata, false, NULL);
+     }
+     if (params->ith == 0) atomic_fetch_add(&mobilemoe_flat_ops, 1);
+     return true;
+@@ -1706,7 +1757,11 @@
+ 
+ #if defined(__ANDROID__)
+     bool pf_considered = false;
+-    const bool pf_requested = ith == 0 && mm_pf_enabled() && !mm_pf_hot_enabled() && pf_shape;
++    const bool pf_requested = ith == 0 && mm_pf_enabled() && !mm_pf_hot_enabled() && !mm_pf_down_enabled() && pf_shape;
++    // Real route is complete after barrier. Only gate/up may hint its registered down peer.
++    if (ith == 0 && pf_shape && src0->type == GGML_TYPE_IQ2_XXS && mm_pf_down_enabled()) {
++        (void) mm_pf_down_hint(src0->data, nb02, matrix_row_counts);
++    }
+     // Before the existing barrier worker0 published one immutable common pair.
+     // Hint later expert AFTER barrier; other workers may begin the hot one.
+     if (ith == 0 && hot_pair->first >= 0) {
+@@ -1715,6 +1770,8 @@
+         pf_considered = true;
+     }
+ #endif
++    const bool use_iq2_mr4=mobilemoe_mr4_eligible(params,src0);
++    uint64_t mr4_groups=0;
+     for (int cur_pos = 0; cur_pos < n_as; ++cur_pos) {
+         int cur_a = cur_pos;
+ #if defined(__ANDROID__)
+@@ -1778,7 +1835,7 @@
+             ggml_compute_forward_mul_mat_id_one_chunk(
+                 dst, src0, src1, ids, cur_a,
+                 ir0_start, ir0_end, ir1_start, ir1_end,
+-                src0_cur, matrix_rows, row_size, src1_cont, wdata
++                src0_cur, matrix_rows, row_size, src1_cont, wdata,use_iq2_mr4,&mr4_groups
+             );
+ 
+             if (nth >= nchunk0 * nchunk1) {
+@@ -1788,6 +1845,7 @@
+             current_chunk = atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed);
+         }
+     }
++    mobilemoe_mr4_record_groups(mr4_groups);
+ }
+ 
+ /////////////////////////////////
+--- a/ggml/src/ggml-cpu/mobilemoe-prefetch.c
++++ b/ggml/src/ggml-cpu/mobilemoe-prefetch.c
+@@ -1,5 +1,6 @@
+ #define _DEFAULT_SOURCE
+ #include "mobilemoe-prefetch.h"
++#include "mobilemoe-experiment.h"
+ #include <assert.h>
+ #include <pthread.h>
+ #include <stdatomic.h>
+@@ -13,14 +14,20 @@
+ #define MAX_HINT (512u*1024u)
+ #define MAX_RANGE (2u*1024u*1024u)
+ #define MAX_TURN_HINT (512ull*1024ull*1024ull)
++#define CAP_DOWN_PAIRS 64
++#define MAX_DOWN_HINT (256u*1024u)
++#define MAX_DOWN_TURN (128ull*1024ull*1024ull)
+ struct range { uintptr_t owner, lo, hi; };
+ static struct range regions[CAP_REGIONS];
++struct down_pair { uintptr_t owner,gate,down; size_t gate_stride,down_stride; };
++static struct down_pair down_pairs[CAP_DOWN_PAIRS];
+ static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+-static atomic_uint_fast64_t counts[5], pair_counts[2];
+-static int flag(const char *name){const char*p=getenv(name);return p&&strcmp(p,"1")==0;}
+-int mm_pf_hot_enabled(void){return flag("MOBILEMOE_EXPERT_HOT_FIRST")&&!flag("MOBILEMOE_EXPERT_PREFETCH");}
+-int mm_pf_enabled(void){return flag("MOBILEMOE_EXPERT_PREFETCH")||mm_pf_hot_enabled();}
+-void mm_pf_stats_reset(void){for(int i=0;i<5;i++)atomic_store(&counts[i],0);for(int i=0;i<2;i++)atomic_store(&pair_counts[i],0);}
++static atomic_uint_fast64_t counts[5], pair_counts[2], down_counts[5];
++int mm_pf_down_enabled(void){return mm_experiment_mode_get()==MM_EXP_DOWN;}
++int mm_pf_hot_enabled(void){return mm_experiment_mode_get()==MM_EXP_HOT;}
++int mm_pf_enabled(void){enum mm_experiment_mode mode=mm_experiment_mode_get();return mode==MM_EXP_LEGACY||mode==MM_EXP_HOT||mode==MM_EXP_DOWN;}
++void mm_pf_stats_reset(void){for(int i=0;i<5;i++)atomic_store(&counts[i],0);for(int i=0;i<2;i++)atomic_store(&pair_counts[i],0);for(int i=0;i<5;i++)atomic_store(&down_counts[i],0);}
++void mm_pf_down_stats(uint64_t out[5]){for(int i=0;i<5;i++)out[i]=atomic_load(&down_counts[i]);}
+ void mm_pf_pair_stats(uint64_t out[2]){for(int i=0;i<2;i++)out[i]=atomic_load(&pair_counts[i]);}
+ void mm_pf_stats(uint64_t out[5]){for(int i=0;i<5;i++)out[i]=atomic_load(&counts[i]);}
+ static size_t page_size(void){long p=sysconf(_SC_PAGESIZE);return p>0&&(p&(p-1))==0?(size_t)p:0;}
+@@ -28,7 +35,8 @@
+  if(!p||!size||a>UINTPTR_MAX-size||a>UINTPTR_MAX-(p-1))return 0;
+  *lo=(a+p-1)&~(uintptr_t)(p-1);*hi=(a+size)&~(uintptr_t)(p-1);return *hi>*lo;
+ }
+-static void remove_locked(uintptr_t owner){for(int i=0;i<CAP_REGIONS;i++)if(regions[i].owner==owner)regions[i]=(struct range){0};}
++static void remove_down_locked(uintptr_t owner){for(int i=0;i<CAP_DOWN_PAIRS;i++)if(down_pairs[i].owner==owner)down_pairs[i]=(struct down_pair){0};}
++static void remove_locked(uintptr_t owner){for(int i=0;i<CAP_REGIONS;i++)if(regions[i].owner==owner)regions[i]=(struct range){0};remove_down_locked(owner);}
+ int mm_pf_register(void *owner,size_t size){
+  uintptr_t lo,hi,a=(uintptr_t)owner;size_t p=page_size();
+  if(!a||!inward(a,size,p,&lo,&hi))return 0;
+@@ -46,6 +54,8 @@
+  uintptr_t o=(uintptr_t)owner,lo=(uintptr_t)addr,hi;
+  if(!o)return;
+  pthread_mutex_lock(&lock);
++ // Invalidate all peer bindings for this owner before any mapping subtraction.
++ remove_down_locked(o);
+  size_t p=page_size();
+  // Original llama unmap ranges are page-aligned. Any mismatch disables owner.
+  if(!p||!size||lo>UINTPTR_MAX-size||lo%p||size%p){remove_locked(o);goto done;}
+@@ -118,6 +128,61 @@
+  *out=(struct mm_pf_pair){first,second,sw};atomic_fetch_add(&pair_counts[0],1);if(sw)atomic_fetch_add(&pair_counts[1],1);
+  pthread_mutex_unlock(&lock);return 1;
+ }
++// Full tensors are only recorded if known original regions share one owner.
++// No name-based matching, graph dependency, weight copying or expert prediction.
++static uintptr_t owner_for(uintptr_t lo,uintptr_t hi){
++ for(int i=0;i<CAP_REGIONS;i++)if(regions[i].owner&&lo>=regions[i].lo&&hi<=regions[i].hi)return regions[i].owner;
++ return 0;
++}
++static int tensor_bounds(uintptr_t a,size_t stride,size_t pg,uintptr_t *lo,uintptr_t *hi){
++ if(!a||!stride||stride>MAX_RANGE||stride>SIZE_MAX/128)return 0;
++ return inward(a,128*stride,pg,lo,hi);
++}
++int mm_pf_down_register(const void *gate,size_t gs,const void *down,size_t ds){
++ if(!mm_pf_down_enabled())return 0;
++ uintptr_t g=(uintptr_t)gate,d=(uintptr_t)down,glo,ghi,dlo,dhi;size_t pg=page_size();
++ if(!tensor_bounds(g,gs,pg,&glo,&ghi)||!tensor_bounds(d,ds,pg,&dlo,&dhi)||g==d)return 0;
++ // Raw spans must be disjoint, including partial edge pages; overflow checked by bounds above.
++ if(g<d+128*ds&&d<g+128*gs)return 0;
++ pthread_mutex_lock(&lock);
++ uintptr_t owner=owner_for(glo,ghi);if(!owner||owner_for(dlo,dhi)!=owner){pthread_mutex_unlock(&lock);return 0;}
++ int slot=-1;
++ for(int i=0;i<CAP_DOWN_PAIRS;i++){
++  if(!down_pairs[i].owner){if(slot<0)slot=i;continue;}
++  if(down_pairs[i].gate==g){
++   struct down_pair q=down_pairs[i];int same=q.owner==owner&&q.down==d&&q.gate_stride==gs&&q.down_stride==ds;
++   // Conflict fails closed; no silently replacing an existing trusted association.
++   if(!same)down_pairs[i].down=0;
++   pthread_mutex_unlock(&lock);return same;
++  }
++ }
++ if(slot>=0)down_pairs[slot]=(struct down_pair){owner,g,d,gs,ds};
++ pthread_mutex_unlock(&lock);return slot>=0;
++}
++// Prefer the earliest nonresident run (CPU down starts at low row chunks), not a long later run.
++static int first_run(const unsigned char *resident,size_t n,size_t cap,size_t *start,size_t *number){
++ *start=*number=0;size_t i=0;while(i<n&&(resident[i]&1))i++;if(i==n)return 0;*start=i;while(i<n&&!(resident[i]&1)&&i-*start<cap)i++;*number=i-*start;return *number>0;
++}
++int mm_pf_down_hint(const void *gate,size_t gs,const int64_t routes[128]){
++ if(!mm_pf_down_enabled()||!gate||!routes)return 0;
++ int selected[2]={-1,-1},n=0;for(int i=0;i<128;i++){if(!routes[i])continue;if(routes[i]!=1||n>=8)return 0;if(n<2)selected[n]=i;n++;}if(n!=8)return 0;
++ pthread_mutex_lock(&lock);struct down_pair pair={0};for(int i=0;i<CAP_DOWN_PAIRS;i++)if(down_pairs[i].owner&&down_pairs[i].gate==(uintptr_t)gate&&down_pairs[i].gate_stride==gs){pair=down_pairs[i];break;}
++ uintptr_t glo,ghi,dlo,dhi;size_t pg=page_size(),cap=MAX_DOWN_HINT/(pg?pg:1);int result=0;
++ if(!pair.owner||!cap||!tensor_bounds(pair.gate,pair.gate_stride,pg,&glo,&ghi)||!tensor_bounds(pair.down,pair.down_stride,pg,&dlo,&dhi)||owner_for(glo,ghi)!=pair.owner||owner_for(dlo,dhi)!=pair.owner)goto done;
++ uint64_t used=atomic_load(&down_counts[3]);if(used>=MAX_DOWN_TURN||MAX_DOWN_TURN-used<pg)goto done;
++ size_t remain=(size_t)((MAX_DOWN_TURN-used)/pg);if(cap>remain)cap=remain;
++ atomic_fetch_add(&down_counts[0],1);
++ for(int i=0;i<2;i++){
++  uintptr_t lo,hi; if(!inward(pair.down+(size_t)selected[i]*pair.down_stride,pair.down_stride,pg,&lo,&hi)||owner_for(lo,hi)!=pair.owner)goto done;
++  size_t pages=(hi-lo)/pg;if(!pages||pages>CAP_PAGES)goto done;
++  unsigned char resident[CAP_PAGES];atomic_fetch_add(&down_counts[1],1);
++  if(mincore((void*)lo,hi-lo,resident)){atomic_fetch_add(&down_counts[4],1);result=-1;goto done;}
++  size_t start,number;if(!first_run(resident,pages,cap,&start,&number))continue;
++  if(madvise((void*)(lo+start*pg),number*pg,MADV_WILLNEED)){atomic_fetch_add(&down_counts[4],1);result=-1;goto done;}
++  atomic_fetch_add(&down_counts[2],1);atomic_fetch_add(&down_counts[3],number*pg);result=1;break;
++ }
++ done:pthread_mutex_unlock(&lock);return result;
++}
+ int mm_pf_hint(const void*addr,size_t size){
+  if(!mm_pf_enabled())return 0;
+  uintptr_t lo,hi;size_t p=page_size();
+--- a/ggml/src/ggml-cpu/mobilemoe-prefetch.h
++++ b/ggml/src/ggml-cpu/mobilemoe-prefetch.h
+@@ -9,6 +9,13 @@
+ // Register only after mmap; subtract/remove immediately BEFORE munmap.
+ int mm_pf_enabled(void);
+ int mm_pf_hot_enabled(void);
++int mm_pf_down_enabled(void);
++// Both tensor spans must be original immutable registered file-map ranges of one owner.
++int mm_pf_down_register(const void *gate,size_t gate_stride,const void *down,size_t down_stride);
++// Exact post-router counts, known same-layer gate key; at most one bounded hint.
++int mm_pf_down_hint(const void *gate,size_t gate_stride,const int64_t routes[128]);
++void mm_pf_down_stats(uint64_t out[5]); // valid gate checks, slab scans, hints, intended bytes, errors
++
+ struct mm_pf_pair { int first, second; int swapped; };
+ static inline int mm_pf_ordered_expert(int pos,const struct mm_pf_pair *p){
+  if(p->swapped){if(pos==p->first)return p->second;if(pos==p->second)return p->first;}
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -18,6 +18,11 @@
+ #include <numeric>
+ #include <sstream>
+ #include <unordered_set>
++
++#if defined(__ANDROID__)
++extern "C" int mm_pf_down_enabled(void);
++extern "C" int mm_pf_down_register(const void *, size_t, const void *, size_t);
++#endif
+ 
+ // dedup helpers
+ 
+@@ -1613,6 +1618,17 @@
+     ggml_tensor * experts = nullptr;
+ 
+     if (gate_up_exps) {
++#if defined(__ANDROID__)
++        // Same model layer, shared actual selected_experts; only record immutable mapped peers.
++        // Do not alter graph edges, tensor layout, route, or the LoRA path.
++        if (mm_pf_down_enabled() && arch == LLM_ARCH_GEMMA4 && loras->empty() && down_exps && n_expert == 128 && n_expert_used == 8 &&
++            gate_up_exps->type == GGML_TYPE_IQ2_XXS && gate_up_exps->ne[0] == 2816 && gate_up_exps->ne[1] == 1408 && gate_up_exps->ne[2] == 128 && gate_up_exps->ne[3] == 1 &&
++            (down_exps->type == GGML_TYPE_IQ4_NL || down_exps->type == GGML_TYPE_Q4_0) && down_exps->ne[0] == 704 && down_exps->ne[1] == 2816 && down_exps->ne[2] == 128 && down_exps->ne[3] == 1 &&
++            !gate_up_exps->view_src && !down_exps->view_src && ggml_is_contiguous(gate_up_exps) && ggml_is_contiguous(down_exps) &&
++            ggml_nbytes(gate_up_exps) == 128*gate_up_exps->nb[2] && ggml_nbytes(down_exps) == 128*down_exps->nb[2]) {
++            (void) mm_pf_down_register(gate_up_exps->data, gate_up_exps->nb[2], down_exps->data, down_exps->nb[2]);
++        }
++#endif
+         // merged gate_up path: one mul_mat_id, then split into gate and up views
+         ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts); // [n_ff*2, n_expert_used, n_tokens]
+         cb(gate_up, "ffn_moe_gate_up", il);
+--- a/tools/cli/cli.cpp
++++ b/tools/cli/cli.cpp
+@@ -1,3 +1,4 @@
++#include "../../ggml/src/ggml-cpu/mobilemoe-experiment.h"
+ #include "chat.h"
+ #include "common.h"
+ #include "arg.h"
+@@ -374,6 +375,9 @@
+ 
+ #if defined(__aarch64__)
+ extern "C" int mobilemoe_iq2_fused_active(void);
++extern "C" int mobilemoe_iq2_mr4_active(void);
++extern "C" void mobilemoe_iq2_mr4_reset(void);
++extern "C" uint64_t mobilemoe_iq2_mr4_count(void);
+ #endif
+ extern "C" int mobilemoe_flat_enabled(void);
+ extern "C" void mobilemoe_flat_reset(void);
+@@ -383,6 +387,8 @@
+ #if defined(__ANDROID__)
+ extern "C" int mm_pf_enabled(void);
+ extern "C" int mm_pf_hot_enabled(void);
++extern "C" int mm_pf_down_enabled(void);
++extern "C" void mm_pf_down_stats(uint64_t out[5]);
+ extern "C" void mm_pf_pair_stats(uint64_t out[2]);
+ extern "C" void mm_pf_stats_reset(void);
+ extern "C" void mm_pf_stats(uint64_t out[5]);
+@@ -441,18 +447,22 @@
+         mobilemoe_emit({{"kind","fatal"},{"code","unsupported_configuration"}});
+         return 1;
+     }
+-    int actual_iq2_fused = 0;
++    int actual_iq2_fused = 0,actual_iq2_mr4 = 0;
+ #if defined(__aarch64__)
+     actual_iq2_fused = mobilemoe_iq2_fused_active();
++    actual_iq2_mr4 = mobilemoe_iq2_mr4_active();
+ #endif
+     const char * profile_env = std::getenv("MOBILEMOE_PROFILE");
+     const bool profile_enabled = profile_env && std::string(profile_env) == "1";
+-    bool prefetch_enabled = false, hot_configured = false;
++    bool prefetch_enabled = false, hot_configured = false, down_configured = false;
+ #if defined(__ANDROID__)
+     prefetch_enabled = mm_pf_enabled() != 0;
+     hot_configured = mm_pf_hot_enabled() != 0;
+-#endif
+-    mobilemoe_emit({{"kind","ready"},{"context",meta.slot_n_ctx},{"iq2_fused",actual_iq2_fused},{"profile_active",profile_enabled},{"flat_configured",mobilemoe_flat_enabled()!=0},{"prefetch_configured",prefetch_enabled},{"hot_configured",hot_configured}});
++    down_configured = mm_pf_down_enabled() != 0;
++#endif
++    const enum mm_experiment_mode mode=mm_experiment_mode_get();
++    if (mode==MM_EXP_CONFLICT) { mobilemoe_emit({{"kind","fatal"},{"code","mixed_experiments"}});return 1; }
++    mobilemoe_emit({{"kind","ready"},{"context",meta.slot_n_ctx},{"experiment_mode",mm_experiment_name(mode)},{"iq2_fused",actual_iq2_fused},{"iq2_mr4",actual_iq2_mr4},{"profile_active",profile_enabled},{"flat_configured",mobilemoe_flat_enabled()!=0},{"prefetch_configured",prefetch_enabled},{"hot_configured",hot_configured},{"down_configured",down_configured}});
+     cli.defaults.cache_prompt = true;
+     int64_t last_id = 0;
+     llama_tokens prior_prompt;
+@@ -498,6 +508,9 @@
+             result_timings timings{};
+             bool completed = false, truncated = false;
+             mobilemoe_flat_reset();
++#if defined(__aarch64__)
++            mobilemoe_iq2_mr4_reset();
++#endif
+ #if defined(__ANDROID__)
+             mm_pf_stats_reset();
+ #endif
+@@ -506,10 +519,14 @@
+                 mobilemoe_emit({{"kind","delta"},{"id",id},{"channel",thought ? "thinking" : "answer"},{"hex",mobilemoe_hex(bytes)}});
+             }, &completed, &truncated);
+             uint64_t profile[20] = {};
+-            uint64_t prefetch[5] = {}, hot[2] = {};
++            uint64_t prefetch[5] = {}, hot[2] = {}, down[5] = {}, mr4_groups = 0;
++#if defined(__aarch64__)
++            mr4_groups = mobilemoe_iq2_mr4_count();
++#endif
+ #if defined(__ANDROID__)
+             mm_pf_stats(prefetch);
+             mm_pf_pair_stats(hot);
++            mm_pf_down_stats(down);
+ #endif
+             mobilemoe_profile_end(profile);
+             if (!completed || answer.empty()) {
+@@ -532,7 +549,8 @@
+                 {"draft_n",timings.draft_n},{"draft_accepted",timings.draft_n_accepted},{"flat_ops",mobilemoe_flat_count()},
+                 {"pf_attempts",prefetch[0]},{"pf_hints",prefetch[1]},{"pf_bytes",prefetch[2]},
+                 {"pf_resident",prefetch[3]},{"pf_errors",prefetch[4]},
+-                {"hot_scans",hot[0]},{"hot_swaps",hot[1]}});
++                {"hot_scans",hot[0]},{"hot_swaps",hot[1]},{"iq2_mr4_groups",mr4_groups},
++                {"down_checks",down[0]},{"down_scans",down[1]},{"down_hints",down[2]},{"down_bytes",down[3]},{"down_errors",down[4]}});
+         } catch (const std::exception &) {
+             mobilemoe_emit({{"kind","fatal"},{"id",id},{"code","invalid_or_failed_request"}});
+             return 1;
+@@ -553,6 +571,13 @@
+     common_init();
+ 
+     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_CLI)) {
++        return 1;
++    }
++
++    const enum mm_experiment_mode requested_mode = mm_experiment_mode_get();
++    const char * experiment_block = mm_experiment_model_block(requested_mode);
++    if (experiment_block) {
++        mobilemoe_emit({{"kind","fatal"},{"code",experiment_block}});
+         return 1;
+     }
+ 
+--- /dev/null
++++ b/ggml/src/ggml-cpu/mobilemoe-experiment.h
+@@ -0,0 +1,29 @@
++#ifndef MOBILEMOE_EXPERIMENT_H
++#define MOBILEMOE_EXPERIMENT_H
++#include <stdlib.h>
++#include <string.h>
++// The combined isolated diagnostic refuses multiple explicit experiment settings.
++// All consumers use the same exact selector; never infer execution from config.
++enum mm_experiment_mode {MM_EXP_OFF=0,MM_EXP_FUSED,MM_EXP_FLAT,MM_EXP_LEGACY,MM_EXP_HOT,MM_EXP_DOWN,MM_EXP_MR4,MM_EXP_CONFLICT};
++static inline enum mm_experiment_mode mm_experiment_mode_get(void){
++ const char *const keys[]={"MOBILEMOE_IQ2_FUSED","MOBILEMOE_FLAT_EXPERTS","MOBILEMOE_EXPERT_PREFETCH","MOBILEMOE_EXPERT_HOT_FIRST","MOBILEMOE_EXPERT_DOWN_PREFETCH","MOBILEMOE_IQ2_MR4"};
++ enum mm_experiment_mode mode=MM_EXP_OFF;
++ for(int i=0;i<6;i++){const char*v=getenv(keys[i]);if(v&&strcmp(v,"1")==0){if(mode!=MM_EXP_OFF)return MM_EXP_CONFLICT;mode=(enum mm_experiment_mode)(i+1);}}
++ return mode;
++}
++static inline const char * mm_experiment_name(enum mm_experiment_mode mode){
++ switch(mode){case MM_EXP_OFF:return "off";case MM_EXP_FUSED:return "fused";case MM_EXP_FLAT:return "flat";case MM_EXP_LEGACY:return "legacy";case MM_EXP_HOT:return "hot";case MM_EXP_DOWN:return "down";case MM_EXP_MR4:return "mr4";default:return "conflict";}
++}
++// Actual model diagnostics allow only off or MR4. Android shared file residency is
++// unresolved; even successful mincore() can synthesize all-one vectors. Do not
++// trust an environment opt-in as proof. Independent synthetic operators can
++// still select all modes because they never enter the model CLI.
++static inline const char * mm_experiment_model_block(enum mm_experiment_mode mode){
++ switch(mode){
++ case MM_EXP_OFF:case MM_EXP_MR4:return NULL;
++ case MM_EXP_CONFLICT:return "mixed_experiments";
++ case MM_EXP_HOT:case MM_EXP_DOWN:case MM_EXP_LEGACY:return "model_residency_unverified";
++ default:return "model_experiment_not_selected";
++ }
++}
++#endif

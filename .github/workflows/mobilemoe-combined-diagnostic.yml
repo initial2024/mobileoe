@@ -1,0 +1,52 @@
+name: MobileMoE independent three-mode ARM64 diagnostic (one free build)
+on:
+  push:
+    branches: ['experiment/mobilemoe-combined-diagnostic-20261225']
+    paths: ['.github/workflows/mobilemoe-combined-diagnostic.yml','tools/ci/combined/**']
+permissions:
+  contents: read
+concurrency:
+  group: mobilemoe-combined-diagnostic-once
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.run_attempt == 1 && github.repository == 'initial2024/mobileoe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build isolated combined native and three model-free diagnostics
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_NAME" = experiment/mobilemoe-combined-diagnostic-20261225
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          tmp=$(mktemp -d)
+          mkdir -p ci-out
+          python3 tools/ci/combined/diagnose.py --selftest | tee ci-out/VERIFY.txt
+          git clone --depth 1 --branch b9590 https://github.com/ggml-org/llama.cpp.git "$tmp/upstream"
+          test "$(git -C "$tmp/upstream" rev-parse HEAD)" = d2462f8f7ac6d80070a587ffebf6cd73730f4280
+          bash tools/ci/combined/build.sh "$tmp/upstream" "$tmp/build" > "$tmp/native.log" 2>&1 || { tail -100 "$tmp/native.log"; exit 1; }
+          grep -F 'PASS 64 reciprocal mode combinations' "$tmp/native.log" | tee -a ci-out/VERIFY.txt
+          grep -F 'PASS default-off/exclusive flags' "$tmp/native.log" | tee -a ci-out/VERIFY.txt
+          grep -F 'PASS 144 pthread real-shape' "$tmp/native.log" | tee -a ci-out/VERIFY.txt
+          tail -10 "$tmp/native.log" | tee -a ci-out/VERIFY.txt
+          install -m 755 "$tmp/build/libllama_machine.so" ci-out/mobilemoe-combined-arm64
+          for mode in hot down mr4; do install -m 755 "$tmp/build/mobilemoe-$mode-selftest" ci-out/; done
+          cp tools/ci/combined/diagnose.py ci-out/diagnose.py
+          cp "$tmp/build/LICENSE-upstream" ci-out/LICENSE-upstream
+          for d in vendor ggml; do if test -d "$tmp/build/$d"; then cp -a "$tmp/build/$d" ci-out/; fi; done
+          printf 'source_commit=%s\nupstream=d2462f8f7ac6d80070a587ffebf6cd73730f4280\nreal_device_quant_tests=NOT_RUN\nreal_device_inference=NOT_RUN\n' "$GITHUB_SHA" >> ci-out/VERIFY.txt
+          cd ci-out
+          sha256sum mobilemoe-combined-arm64 mobilemoe-hot-selftest mobilemoe-down-selftest mobilemoe-mr4-selftest diagnose.py VERIFY.txt LICENSE-upstream > SHA256SUMS
+          test "$(stat -c%s mobilemoe-combined-arm64)" -lt 30000000
+          for mode in hot down mr4; do test "$(stat -c%s mobilemoe-$mode-selftest)" -lt 15000000; done
+      - name: Deliver private-downloadable model-free diagnostic
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: MobileMoE-combined-ARM64-diagnostic
+          path: ci-out/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 6
