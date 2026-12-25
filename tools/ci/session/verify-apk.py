@@ -52,6 +52,8 @@ def apk(path,aapt):
         assert all(x in machine for x in [b'MOBILEMOE_MACHINE',b'MMOE_JSON',b'MOBILEMOE_DEFER_MMAP',b'dropped_pairs',b'prior_prompt_common',b'prior_prompt_tokens',b'MOBILEMOE_IQ2_FUSED',b'iq2_fused'])
         elf(machine)
         assert z.read('assets/gguf/machine-cli.patch')==pathlib.Path('tools/ci/session/machine-cli.patch').read_bytes()
+        assert z.read('assets/gguf/prefetch-after-v24.patch')==pathlib.Path('tools/ci/session/prefetch-after-v24.patch').read_bytes()
+        assert z.read('assets/gguf/profile-split-after-prefetch.patch')==pathlib.Path('tools/ci/session/profile-split-after-prefetch.patch').read_bytes()
         assert z.read('assets/gguf/flat-expert-queue.patch')==pathlib.Path('tools/ci/session/flat-expert-queue.patch').read_bytes()
         assert z.read('assets/gguf/profile-snapshot.patch')==pathlib.Path('tools/ci/session/profile-snapshot.patch').read_bytes()
         assert z.read('assets/gguf/iq2-fused.patch')==pathlib.Path('tools/ci/session/iq2-fused.patch').read_bytes()
@@ -61,7 +63,7 @@ def apk(path,aapt):
             assert 'assets/gguf/'+n in names,n
     badging=subprocess.check_output([aapt,'dump','badging',path],text=True)
     assert "package: name='app.mobilemoe.chat.v2research'" in badging,badging[:2000]
-    assert "versionCode='4'" in badging and "versionName='2.4.0-research.1'" in badging
+    assert "versionCode='5'" in badging and "versionName='2.5.0-research.1'" in badging
     assert "native-code: 'arm64-v8a'" in badging
     perms=subprocess.check_output([aapt,'dump','permissions',path],text=True)
     assert 'android.permission.INTERNET' not in perms and 'android.permission.RECORD_AUDIO' not in perms,perms

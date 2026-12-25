@@ -82,7 +82,7 @@
                  break;
              }
              result = rd.next(should_stop);
-@@ -352,6 +371,150 @@
+@@ -352,6 +371,170 @@
      return matches;
  }
  
@@ -94,7 +94,12 @@
 +extern "C" void mobilemoe_flat_reset(void);
 +extern "C" unsigned mobilemoe_flat_count(void);
 +extern "C" void mobilemoe_profile_begin(int enabled);
-+extern "C" void mobilemoe_profile_end(uint64_t out[14]);
++extern "C" void mobilemoe_profile_end(uint64_t out[20]);
++#if defined(__ANDROID__)
++extern "C" int mm_pf_enabled(void);
++extern "C" void mm_pf_stats_reset(void);
++extern "C" void mm_pf_stats(uint64_t out[5]);
++#endif
 +// Offline app machine protocol. Full retained history supplied per request; native server owns KV.
 +// stdout records are prefixed; content bytes hex-encoded so split UTF-8 never corrupts JSON.
 +static void mobilemoe_emit(const json & value) {
@@ -155,7 +160,11 @@
 +#endif
 +    const char * profile_env = std::getenv("MOBILEMOE_PROFILE");
 +    const bool profile_enabled = profile_env && std::string(profile_env) == "1";
-+    mobilemoe_emit({{"kind","ready"},{"context",meta.slot_n_ctx},{"iq2_fused",actual_iq2_fused},{"profile_active",profile_enabled},{"flat_configured",mobilemoe_flat_enabled()!=0}});
++    bool prefetch_enabled = false;
++#if defined(__ANDROID__)
++    prefetch_enabled = mm_pf_enabled() != 0;
++#endif
++    mobilemoe_emit({{"kind","ready"},{"context",meta.slot_n_ctx},{"iq2_fused",actual_iq2_fused},{"profile_active",profile_enabled},{"flat_configured",mobilemoe_flat_enabled()!=0},{"prefetch_configured",prefetch_enabled}});
 +    cli.defaults.cache_prompt = true;
 +    int64_t last_id = 0;
 +    llama_tokens prior_prompt;
@@ -201,11 +210,18 @@
 +            result_timings timings{};
 +            bool completed = false, truncated = false;
 +            mobilemoe_flat_reset();
++#if defined(__ANDROID__)
++            mm_pf_stats_reset();
++#endif
 +            mobilemoe_profile_begin(profile_enabled ? 1 : 0);
 +            const std::string answer = cli.generate_completion(timings, [&](const std::string & bytes, bool thought) {
 +                mobilemoe_emit({{"kind","delta"},{"id",id},{"channel",thought ? "thinking" : "answer"},{"hex",mobilemoe_hex(bytes)}});
 +            }, &completed, &truncated);
-+            uint64_t profile[14] = {};
++            uint64_t profile[20] = {};
++            uint64_t prefetch[5] = {};
++#if defined(__ANDROID__)
++            mm_pf_stats(prefetch);
++#endif
 +            mobilemoe_profile_end(profile);
 +            if (!completed || answer.empty()) {
 +                mobilemoe_emit({{"kind","error"},{"id",id},{"code","incomplete"}});
@@ -216,13 +232,17 @@
 +                    {"wall_us",profile[0]},{"iq2_us",profile[1]},{"down_us",profile[2]},{"other_moe_us",profile[3]},
 +                    {"dense_attn_us",profile[4]},{"fused_us",profile[5]},{"other_us",profile[6]},
 +                    {"iq2_n",profile[7]},{"down_n",profile[8]},{"other_moe_n",profile[9]},
-+                    {"dense_attn_n",profile[10]},{"fused_n",profile[11]},{"other_n",profile[12]}});
++                    {"dense_attn_n",profile[10]},{"fused_n",profile[11]},{"other_n",profile[12]},
++                    {"wide_mm_us",profile[14]},{"other_mm_us",profile[15]},{"flash_us",profile[16]},
++                    {"wide_mm_n",profile[17]},{"other_mm_n",profile[18]},{"flash_n",profile[19]}});
 +            }
 +            prior_prompt = current_prompt; // only a successfully finished native turn
 +            mobilemoe_emit({{"kind","done"},{"id",id},{"truncated",truncated},
 +                {"prompt_n",timings.prompt_n},{"cache_n",timings.cache_n},{"generated_n",timings.predicted_n},
 +                {"prefill_tps",timings.prompt_per_second},{"decode_tps",timings.predicted_per_second},
-+                {"draft_n",timings.draft_n},{"draft_accepted",timings.draft_n_accepted},{"flat_ops",mobilemoe_flat_count()}});
++                {"draft_n",timings.draft_n},{"draft_accepted",timings.draft_n_accepted},{"flat_ops",mobilemoe_flat_count()},
++                {"pf_attempts",prefetch[0]},{"pf_hints",prefetch[1]},{"pf_bytes",prefetch[2]},
++                {"pf_resident",prefetch[3]},{"pf_errors",prefetch[4]}});
 +        } catch (const std::exception &) {
 +            mobilemoe_emit({{"kind","fatal"},{"id",id},{"code","invalid_or_failed_request"}});
 +            return 1;
@@ -233,7 +253,7 @@
  static constexpr size_t FILE_GLOB_MAX_RESULTS = 100;
  
  // satisfies -Wmissing-declarations
-@@ -401,23 +564,34 @@
+@@ -401,23 +584,34 @@
      SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
  #endif
  

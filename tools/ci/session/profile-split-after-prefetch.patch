@@ -1,0 +1,65 @@
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3089,19 +3089,20 @@
+ // Only one opted-in machine request at a time. Never collect input data.
+ static atomic_bool mobilemoe_profile_active;
+ static atomic_uint mobilemoe_profile_graphs;
+-static atomic_uint_fast64_t mobilemoe_profile_totals[13];
++static atomic_uint_fast64_t mobilemoe_profile_totals[19];
+ void mobilemoe_profile_begin(int enabled);
+-void mobilemoe_profile_end(uint64_t out[14]);
++void mobilemoe_profile_end(uint64_t out[20]);
+ void mobilemoe_profile_begin(int enabled) {
+     atomic_store(&mobilemoe_profile_active, false);
+     atomic_store(&mobilemoe_profile_graphs, 0);
+-    for (int i = 0; i < 13; ++i) atomic_store(&mobilemoe_profile_totals[i], 0);
++    for (int i = 0; i < 19; ++i) atomic_store(&mobilemoe_profile_totals[i], 0);
+     atomic_store(&mobilemoe_profile_active, enabled != 0);
+ }
+-void mobilemoe_profile_end(uint64_t out[14]) {
++void mobilemoe_profile_end(uint64_t out[20]) {
+     atomic_store(&mobilemoe_profile_active, false);
+     for (int i = 0; i < 13; ++i) out[i] = atomic_load(&mobilemoe_profile_totals[i]);
+     out[13] = atomic_load(&mobilemoe_profile_graphs);
++    for (int i = 0; i < 6; ++i) out[14+i] = atomic_load(&mobilemoe_profile_totals[13+i]);
+ }
+ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
+@@ -3137,6 +3138,8 @@
+         atomic_fetch_add_explicit(&mobilemoe_profile_graphs, 1, memory_order_relaxed) < 256;
+     uint64_t profile_us[6] = {0};
+     unsigned profile_count[6] = {0};
++    uint64_t profile_mat_us[3] = {0};
++    unsigned profile_mat_count[3] = {0};
+     const uint64_t profile_start = profiling ? ggml_time_us() : 0;
+ 
+     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
+@@ -3178,8 +3181,16 @@
+                 kind = type == GGML_TYPE_IQ2_XXS ? 0 :
+                     (type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_0 ? 1 : 2);
+             } else if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_FLASH_ATTN_EXT) kind = 3;
+-            profile_us[kind] += ggml_time_us() - profile_node_start;
++            const uint64_t elapsed = ggml_time_us() - profile_node_start;
++            profile_us[kind] += elapsed;
+             ++profile_count[kind];
++            if (kind == 3) {
++                // Shape-only label; no raw tensor names, prompt/token values or metadata.
++                unsigned sub = node->op == GGML_OP_FLASH_ATTN_EXT ? 2 :
++                    (node->src[0] && node->ne[0] >= 65536 && node->src[0]->ne[1] == node->ne[0] ? 0 : 1);
++                profile_mat_us[sub] += elapsed;
++                ++profile_mat_count[sub];
++            }
+         }
+     }
+ 
+@@ -3195,6 +3206,10 @@
+         for (int i = 0; i < 6; ++i) {
+             atomic_fetch_add(&mobilemoe_profile_totals[1+i], profile_us[i]);
+             atomic_fetch_add(&mobilemoe_profile_totals[7+i], profile_count[i]);
++        }
++        for (int i = 0; i < 3; ++i) {
++            atomic_fetch_add(&mobilemoe_profile_totals[13+i], profile_mat_us[i]);
++            atomic_fetch_add(&mobilemoe_profile_totals[16+i], profile_mat_count[i]);
+         }
+     }
+ 

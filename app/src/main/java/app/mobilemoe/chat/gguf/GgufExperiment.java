@@ -70,7 +70,7 @@ public final class GgufExperiment {
    cmd.addAll(profile.speculativeArgs());
    ProcessBuilder pb=new ProcessBuilder(cmd);pb.directory(context.getFilesDir());
    Iterator<String> it=pb.environment().keySet().iterator();while(it.hasNext()){String k=it.next();if(k.startsWith("LLAMA_ARG_")||k.startsWith("MOBILEMOE_"))it.remove();}
-   pb.environment().put("MOBILEMOE_DEFER_MMAP","1");pb.environment().put("MOBILEMOE_MACHINE","1");if(profile.fused)pb.environment().put("MOBILEMOE_IQ2_FUSED","1");if(profile.profiling)pb.environment().put("MOBILEMOE_PROFILE","1");if(profile.flat)pb.environment().put("MOBILEMOE_FLAT_EXPERTS","1");
+   pb.environment().put("MOBILEMOE_DEFER_MMAP","1");pb.environment().put("MOBILEMOE_MACHINE","1");if(profile.fused)pb.environment().put("MOBILEMOE_IQ2_FUSED","1");if(profile.profiling)pb.environment().put("MOBILEMOE_PROFILE","1");if(profile.flat)pb.environment().put("MOBILEMOE_FLAT_EXPERTS","1");if(profile.prefetch)pb.environment().put("MOBILEMOE_EXPERT_PREFETCH","1");
    p=pb.start();process=p;final Process child=p;
    FutureTask<String> fr=new FutureTask<>(()->readPid(child.getInputStream()));new Thread(fr,"mm-machine-pid").start();
    String pid=fr.get(2,TimeUnit.SECONDS);ProcCounters first=procSample(pid);
@@ -83,7 +83,7 @@ public final class GgufExperiment {
     peak.accumulateAndGet(rss,Math::max);
     if(rss>HARD||field(status,"RssAnon")+field(status,"RssShmem")>cap)throw new IOException("memory cap");
    };
-   MachineTransport t=new MachineTransport(child,ctx,guard,180000,profile.fused,profile.profiling,profile.flat);
+   MachineTransport t=new MachineTransport(child,ctx,guard,180000,profile.fused,profile.profiling,profile.flat,profile.prefetch);
    MachineOwner owner=new MachineOwner(child,lease,t,key,pid,peak);
    synchronized(machineLock){machine=owner;}reapMachine(owner);handed=true;return owner;
   }finally{
@@ -98,7 +98,7 @@ public final class GgufExperiment {
   new Thread(()->{
    boolean ok=false;String result="会话未完成，已安全停止";MachineOwner owner=null;
    try{
-    String key=ctx+":"+profile.threads+":"+profile.batch+":"+profile.microbatch+":"+profile.thinking+":"+profile.lookup+":"+profile.fused+":"+profile.profiling+":"+profile.flat;
+    String key=ctx+":"+profile.threads+":"+profile.batch+":"+profile.microbatch+":"+profile.thinking+":"+profile.lookup+":"+profile.fused+":"+profile.profiling+":"+profile.flat+":"+profile.prefetch;
     owner=machine;
     if(owner!=null&&(!owner.transport.alive()||!owner.profile.equals(key))){
      owner.transport.close();if(!owner.transport.awaitStopped(5000))throw new IOException("old worker");
@@ -119,7 +119,7 @@ public final class GgufExperiment {
     if(cancel.get())throw new IOException("cancel");
     String io="I/O/CPU=未知";try{if(before!=null)io=before.delta(procSample(owner.pid));}catch(Exception unavailable){}
     ok=true;result=String.format(Locale.ROOT,"预填 %.2f t/s · 生成 %.2f t/s · KV复用 %d token · RSS %.2f GiB",r.prefill,r.decode,r.cache,(double)owner.peak.get()/GIB)+
-       "\n原生预填="+r.prompt+" · 前次原始提示共同前缀="+r.priorCommon+"/"+r.priorTokens+" · 本轮提示="+r.totalPrompt+" · 实际生成="+r.generated+" · 草稿通过="+r.accepted+"/"+r.draft+" · 丢弃历史对="+r.dropped+(r.truncated?" · 达到生成限制":"")+(profile.fused?" · IQ2融合已确认":"")+"\n"+io+(r.profileSummary==null?"":"\n"+r.profileSummary)+(profile.flat?"\n跨专家队列：实际执行 "+r.flatOps+" 算子"+(r.flatOps==0?"（本轮均使用原调度）":""):"");
+       "\n原生预填="+r.prompt+" · 前次原始提示共同前缀="+r.priorCommon+"/"+r.priorTokens+" · 本轮提示="+r.totalPrompt+" · 实际生成="+r.generated+" · 草稿通过="+r.accepted+"/"+r.draft+" · 丢弃历史对="+r.dropped+(r.truncated?" · 达到生成限制":"")+(profile.fused?" · IQ2融合已确认":"")+"\n"+io+(r.profileSummary==null?"":"\n"+r.profileSummary)+(profile.flat?"\n跨专家队列：实际执行 "+r.flatOps+" 算子"+(r.flatOps==0?"（本轮均使用原调度）":""):"")+(r.prefetchSummary==null?"":"\n"+r.prefetchSummary);
    }catch(Exception e){if(owner!=null)owner.transport.close();if(cancel.get())result="已取消并释放会话";}
    finally{finish(l,ok,result);}
   },"gguf-machine-call").start();return true;

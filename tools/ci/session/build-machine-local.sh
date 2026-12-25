@@ -16,7 +16,13 @@ cd "$out/source"
 test "$(git hash-object ggml/src/ggml-cpu/arch/arm/quants.c)" = fe621332970829fc446107cdc3ef3b06eff81ee7
 git apply --check "$here/defer-mmap.patch" "$here/machine-cli.patch" "$here/iq2-fused.patch" "$here/profile-snapshot.patch" "$here/flat-expert-queue.patch"
 git apply "$here/defer-mmap.patch" "$here/machine-cli.patch" "$here/iq2-fused.patch" "$here/profile-snapshot.patch" "$here/flat-expert-queue.patch"
-test "$(git diff --name-only | LC_ALL=C sort | paste -sd,)" = ggml/src/ggml-cpu/arch/arm/quants.c,ggml/src/ggml-cpu/ggml-cpu.c,src/llama-mmap.cpp,tools/cli/cli.cpp
+git apply --check "$here/prefetch-after-v24.patch"
+git apply "$here/prefetch-after-v24.patch"
+git apply --check "$here/profile-split-after-prefetch.patch"
+git apply "$here/profile-split-after-prefetch.patch"
+cmp "$here/mobilemoe-prefetch.c" ggml/src/ggml-cpu/mobilemoe-prefetch.c
+cmp "$here/mobilemoe-prefetch.h" ggml/src/ggml-cpu/mobilemoe-prefetch.h
+test "$(git diff --name-only | LC_ALL=C sort | paste -sd,)" = ggml/src/ggml-cpu/CMakeLists.txt,ggml/src/ggml-cpu/arch/arm/quants.c,ggml/src/ggml-cpu/ggml-cpu.c,src/llama-mmap.cpp,tools/cli/cli.cpp
 # Separate model-free native selftest, compiled with identical pinned backend and flags.
 cp "$here/flat-selftest.cpp" tools/cli/mobilemoe-flat-selftest.cpp
 cat >> tools/cli/CMakeLists.txt <<'CMAKE'
@@ -90,7 +96,7 @@ d=subprocess.check_output(['readelf','-dW',str(p)],text=True)
 deps=re.findall(r'NEEDED.*\[(.*?)\]',d)
 assert deps and set(deps)<= {'libc.so','libm.so','libdl.so','liblog.so','libandroid.so'}
 assert not re.search(r'\((?:RPATH|RUNPATH)\)',d)
-assert all(marker in b for marker in [b'MOBILEMOE_DEFER_MMAP',b'MOBILEMOE_MACHINE',b'MMOE_JSON',b'dropped_pairs',b'MOBILEMOE_IQ2_FUSED',b'iq2_fused',b'profile_active',b'wall_us',b'flat_configured',b'flat_ops',b'MOBILEMOE_FLAT_EXPERTS'])
+assert all(marker in b for marker in [b'MOBILEMOE_DEFER_MMAP',b'MOBILEMOE_MACHINE',b'MMOE_JSON',b'dropped_pairs',b'MOBILEMOE_IQ2_FUSED',b'iq2_fused',b'profile_active',b'wall_us',b'flat_configured',b'flat_ops',b'MOBILEMOE_FLAT_EXPERTS',b'MOBILEMOE_EXPERT_PREFETCH',b'prefetch_configured',b'wide_mm_us'])
 print('PASS static ARM64 Android ELF checks; device inference untested')
 PY2
 sha256sum "$bin" | awk '{print $1}' > "$out/MACHINE_SHA256"

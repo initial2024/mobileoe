@@ -22,16 +22,16 @@ public final class MachineTransport implements AutoCloseable {
   public final String answer,thinking;
   public final int prompt,cache,generated,dropped,priorCommon,priorTokens,totalPrompt,draft,accepted;
   public final boolean truncated;
-  public final String profileSummary;public final int flatOps;
+  public final String profileSummary,prefetchSummary;public final int flatOps;
   public final double prefill,decode;
-  Result(String answer,String thinking,int prompt,int cache,int generated,int dropped,int priorCommon,int priorTokens,int totalPrompt,int draft,int accepted,boolean truncated,double prefill,double decode,String profileSummary,int flatOps){
-   this.answer=answer;this.thinking=thinking;this.prompt=prompt;this.cache=cache;this.generated=generated;this.dropped=dropped;this.priorCommon=priorCommon;this.priorTokens=priorTokens;this.totalPrompt=totalPrompt;this.draft=draft;this.accepted=accepted;this.truncated=truncated;this.prefill=prefill;this.decode=decode;this.profileSummary=profileSummary;this.flatOps=flatOps;
+  Result(String answer,String thinking,int prompt,int cache,int generated,int dropped,int priorCommon,int priorTokens,int totalPrompt,int draft,int accepted,boolean truncated,double prefill,double decode,String profileSummary,int flatOps,String prefetchSummary){
+   this.answer=answer;this.thinking=thinking;this.prompt=prompt;this.cache=cache;this.generated=generated;this.dropped=dropped;this.priorCommon=priorCommon;this.priorTokens=priorTokens;this.totalPrompt=totalPrompt;this.draft=draft;this.accepted=accepted;this.truncated=truncated;this.prefill=prefill;this.decode=decode;this.profileSummary=profileSummary;this.flatOps=flatOps;this.prefetchSummary=prefetchSummary;
   }
  }
  private static final int MAX_FRAME=65536, MAX_TEXT=16384;
  private static final String PREFIX="MMOE_JSON ";
  private final Process child; private final Guard guard;
- private final int context;private final boolean expectedProfile,expectedFlat;
+ private final int context;private final boolean expectedProfile,expectedFlat,expectedPrefetch;
  private final BlockingQueue<String> queue=new ArrayBlockingQueue<>(256);
  private final ScheduledExecutorService watchdog=Executors.newSingleThreadScheduledExecutor(r->{Thread t=new Thread(r,"mm-machine-guard");t.setDaemon(true);return t;});
  private volatile boolean closed,ready,active;
@@ -44,9 +44,10 @@ public final class MachineTransport implements AutoCloseable {
  public MachineTransport(Process p,int ctx,Guard g,long readyMs)throws IOException {this(p,ctx,g,readyMs,false);}
  public MachineTransport(Process p,int ctx,Guard g,long readyMs,boolean expectedFused)throws IOException {this(p,ctx,g,readyMs,expectedFused,false);}
  public MachineTransport(Process p,int ctx,Guard g,long readyMs,boolean expectedFused,boolean expectedProfile)throws IOException {this(p,ctx,g,readyMs,expectedFused,expectedProfile,false);}
- public MachineTransport(Process p,int ctx,Guard g,long readyMs,boolean expectedFused,boolean expectedProfile,boolean expectedFlat)throws IOException {
+ public MachineTransport(Process p,int ctx,Guard g,long readyMs,boolean expectedFused,boolean expectedProfile,boolean expectedFlat)throws IOException {this(p,ctx,g,readyMs,expectedFused,expectedProfile,expectedFlat,false);}
+ public MachineTransport(Process p,int ctx,Guard g,long readyMs,boolean expectedFused,boolean expectedProfile,boolean expectedFlat,boolean expectedPrefetch)throws IOException {
   if(p==null||g==null||!RunProfile.contextAllowed(ctx)||readyMs<=0||readyMs>180000)throw new IOException("configuration");
-  child=p;context=ctx;this.expectedProfile=expectedProfile;this.expectedFlat=expectedFlat;guard=g;out=p.getOutputStream();active=true;
+  child=p;context=ctx;this.expectedProfile=expectedProfile;this.expectedFlat=expectedFlat;this.expectedPrefetch=expectedPrefetch;guard=g;out=p.getOutputStream();active=true;
   reader=new Thread(()->readLoop(p.getInputStream()),"mm-machine-stdout");reader.setDaemon(true);reader.start();
   err=new Thread(()->{try(InputStream in=p.getErrorStream()){byte[] b=new byte[4096];while(in.read(b)!=-1){}}catch(IOException ignored){}},"mm-machine-stderr");err.setDaemon(true);err.start();
   watchdog.scheduleWithFixedDelay(()->{
@@ -56,8 +57,8 @@ public final class MachineTransport implements AutoCloseable {
   },0,200,TimeUnit.MILLISECONDS);
   try{
    Map<String,String> r=read(deadline(readyMs));
-   exact(r,"kind","context","iq2_fused","profile_active","flat_configured");
-   if(!"ready".equals(str(r,"kind"))||number(r,"context")!=ctx||number(r,"iq2_fused")!=(expectedFused?1:0)||bool(r,"profile_active")!=expectedProfile||bool(r,"flat_configured")!=expectedFlat)throw new IOException("handshake or IQ2 path unsupported");
+   exact(r,"kind","context","iq2_fused","profile_active","flat_configured","prefetch_configured");
+   if(!"ready".equals(str(r,"kind"))||number(r,"context")!=ctx||number(r,"iq2_fused")!=(expectedFused?1:0)||bool(r,"profile_active")!=expectedProfile||bool(r,"flat_configured")!=expectedFlat||bool(r,"prefetch_configured")!=expectedPrefetch)throw new IOException("handshake or IQ2 path unsupported");
    ready=true;idleSince=System.nanoTime();active=false;
   }catch(IOException|RuntimeException e){close();throw new IOException("worker failed to become ready",e);}
  }
@@ -107,7 +108,7 @@ public final class MachineTransport implements AutoCloseable {
  private static String str(Map<String,String> m,String k)throws IOException{String v=m.get(k);if(v==null||!v.startsWith("\""))throw new IOException("string");return v.substring(1,v.length()-1);}
  private static int number(Map<String,String> m,String k)throws IOException{try{int v=Integer.parseInt(m.get(k));if(v<0)throw new NumberFormatException();return v;}catch(RuntimeException e){throw new IOException("integer",e);}}
  private static String parseProfile(Map<String,String> r)throws IOException{
-  exact(r,"kind","id","graphs","limited","wall_us","iq2_us","down_us","other_moe_us","dense_attn_us","fused_us","other_us","iq2_n","down_n","other_moe_n","dense_attn_n","fused_n","other_n");
+  exact(r,"kind","id","graphs","limited","wall_us","iq2_us","down_us","other_moe_us","dense_attn_us","fused_us","other_us","iq2_n","down_n","other_moe_n","dense_attn_n","fused_n","other_n","wide_mm_us","other_mm_us","flash_us","wide_mm_n","other_mm_n","flash_n");
   int graphs=number(r,"graphs");boolean limited=bool(r,"limited");
   if(graphs<1||graphs>256||(limited&&graphs!=256))throw new IOException("profile graph count");
   long wall=profileLong(r,"wall_us"),sum=0;StringBuilder b=new StringBuilder("原生算子采样 "+graphs+" 图"+(limited?"（达到采集上限，非全程）":"")+" · "+wall/1000+" ms");
@@ -118,6 +119,10 @@ public final class MachineTransport implements AutoCloseable {
    b.append(" · ").append(names[i]).append(" ").append(us/1000).append("ms/").append(n);
   }
   if(wall==0||sum>wall)throw new IOException("profile time bounds");
+  long split=0;long splitN=0;
+  String[] subNames={"宽输出矩阵","其他矩阵","Flash注意力"},subKeys={"wide_mm","other_mm","flash"};
+  for(int i=0;i<3;i++){long us=profileLong(r,subKeys[i]+"_us");int c=number(r,subKeys[i]+"_n");if(c>100000000||(c==0&&us!=0))throw new IOException("matrix subdivision");split+=us;splitN+=c;b.append(" · ").append(subNames[i]).append(" ").append(us/1000).append("ms/").append(c);}
+  if(split!=profileLong(r,"dense_attn_us")||splitN!=number(r,"dense_attn_n"))throw new IOException("matrix totals");
   return b.toString();
  }
  private static long profileLong(Map<String,String> m,String k)throws IOException{try{long v=Long.parseLong(m.get(k));if(v<0||v>1000000000000L)throw new NumberFormatException();return v;}catch(RuntimeException e){throw new IOException("profile integer",e);}}
@@ -188,12 +193,15 @@ public final class MachineTransport implements AutoCloseable {
      if(!expectedProfile||profileSummary!=null||prompt<0)throw new IOException("unexpected profile");
      profileSummary=parseProfile(r);
     }else if("done".equals(kind)){
-     exact(r,"kind","id","truncated","prompt_n","cache_n","generated_n","prefill_tps","decode_tps","draft_n","draft_accepted","flat_ops");
+     exact(r,"kind","id","truncated","prompt_n","cache_n","generated_n","prefill_tps","decode_tps","draft_n","draft_accepted","flat_ops","pf_attempts","pf_hints","pf_bytes","pf_resident","pf_errors");
      if(prompt<0||expectedProfile!=(profileSummary!=null))throw new IOException("missing plan or profile");answer.add("",true);thought.add("",true);
      int gen=number(r,"generated_n"),cached=number(r,"cache_n"),eval=number(r,"prompt_n");
      int flatOps=number(r,"flat_ops");if(flatOps>100000000||(!expectedFlat&&flatOps!=0))throw new IOException("flat operation receipt");
+     int pa=number(r,"pf_attempts"),ph=number(r,"pf_hints"),pr=number(r,"pf_resident"),pe=number(r,"pf_errors");long pb=profileLong(r,"pf_bytes");
+     if(pa>100000000||(long)ph+pr+pe!=pa||pb>(long)ph*524288L||pb>536870912L||pb<(long)ph*4096L||(ph==0&&pb!=0)||(!expectedPrefetch&&(pa!=0||pb!=0)))throw new IOException("prefetch receipt");
+     String pf=expectedPrefetch?"已选择专家预读：合法检查 "+pa+" · 已建议 "+ph+" · "+pb+" bytes（非实际读取） · 已驻留 "+pr+" · 失败 "+pe+(pb==536870912L?" · 本轮预算已满":""):null;
      if(answer.text.length()==0||gen>tokens||cached>context||eval>context||number(r,"draft_accepted")>number(r,"draft_n"))throw new IOException("invalid receipt");
-     return new Result(answer.text.toString(),thought.text.toString(),eval,cached,gen,dropped,common,prior,prompt,number(r,"draft_n"),number(r,"draft_accepted"),bool(r,"truncated"),decimal(r,"prefill_tps"),decimal(r,"decode_tps"),profileSummary,flatOps);
+     return new Result(answer.text.toString(),thought.text.toString(),eval,cached,gen,dropped,common,prior,prompt,number(r,"draft_n"),number(r,"draft_accepted"),bool(r,"truncated"),decimal(r,"prefill_tps"),decimal(r,"decode_tps"),profileSummary,flatOps,pf);
     }else throw new IOException("unknown kind");
    }
   }catch(IOException|RuntimeException e){close();throw new IOException("request stopped; session discarded",e);}

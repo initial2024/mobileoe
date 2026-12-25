@@ -33,7 +33,7 @@ public class MachineTest {
   check(new RunProfile(6,128,false,false,false,true,true).profiling);
   try(MachineTransport t=new MachineTransport(process("profileok"),512,()->{},3000,false,true)){
    MachineTransport.Result first=t.request(Collections.emptyList(),question,64,3000,(c,v)->{});
-   check(first.profileSummary.contains("IQ2 3ms/2"));check(first.profileSummary.contains("2 图"));check(t.alive());
+   check(first.profileSummary.contains("IQ2 3ms/2"));check(first.profileSummary.contains("2 图"));check(first.profileSummary.contains("宽输出矩阵 1ms/1"));check(t.alive());
   }
   try(MachineTransport t=new MachineTransport(process("profilelimited"),512,()->{},3000,false,true)){
    check(t.request(Collections.emptyList(),question,64,3000,(c,v)->{}).profileSummary.contains("非全程"));
@@ -56,6 +56,17 @@ public class MachineTest {
   }
   reject(()->new MachineTransport(process("ok"),512,()->{},3000,false,false,true));
   try(MachineTransport t=new MachineTransport(process("wrongflat"),512,()->{},3000)){
+   reject(()->t.request(Collections.emptyList(),question,64,3000,(c,v)->{}));check(t.awaitStopped(3000));
+  }
+  check(!new RunProfile(6,128,false,false).prefetch);
+  check(new RunProfile(6,128,false,false,false,false,true,false,true).prefetch);
+  try{new RunProfile(6,128,false,false,false,false,false,true,true);throw new AssertionError("flat+prefetch accepted");}catch(IllegalArgumentException expected){count++;}
+  try(MachineTransport t=new MachineTransport(process("prefetchok"),512,()->{},3000,false,false,false,true)){
+   MachineTransport.Result out=t.request(Collections.emptyList(),question,64,3000,(c,v)->{});
+   check(out.prefetchSummary.contains("65536 bytes"));check(out.prefetchSummary.contains("非实际读取"));check(t.alive());
+  }
+  reject(()->new MachineTransport(process("ok"),512,()->{},3000,false,false,false,true));
+  try(MachineTransport t=new MachineTransport(process("prefetchbad"),512,()->{},3000,false,false,false,true)){
    reject(()->t.request(Collections.emptyList(),question,64,3000,(c,v)->{}));check(t.awaitStopped(3000));
   }
   for(String mode:Arrays.asList("wrong","invalid")){
