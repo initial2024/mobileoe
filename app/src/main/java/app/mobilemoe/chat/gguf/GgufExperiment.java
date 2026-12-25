@@ -1,6 +1,7 @@
 package app.mobilemoe.chat.gguf;
 import android.app.ActivityManager;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -22,6 +23,7 @@ public final class GgufExperiment {
  private volatile Process process;private volatile InputStream importing;
  private final Object machineLock=new Object();
  private volatile MachineOwner machine;
+ private volatile String activeSha=GgufCore.MODEL_SHA;
  private static final class MachineOwner {
   final Process child;final EngineLease lease;final MachineTransport transport;final String profile,pid;
   final java.util.concurrent.atomic.AtomicLong peak;
@@ -54,14 +56,14 @@ public final class GgufExperiment {
   try(InputStream in=new FileInputStream(machineBinary())){byte[] buf=new byte[65536];int n;while((n=in.read(buf))>0)d.update(buf,0,n);}
   return GgufCore.hex(d.digest()).equals(machineDigest());
  }
- private MachineOwner createMachine(RunProfile profile,int ctx,String key)throws Exception{
-  if(Build.VERSION.SDK_INT<34||available()<4*GIB||!cool()||!ready()||!verifiedMachine())throw new IOException("machine launch gate");
+ private MachineOwner createMachineFor(File modelPath,RunProfile profile,int ctx,String key,long readyMs)throws Exception{
+  if(Build.VERSION.SDK_INT<34||available()<4*GIB||!cool()||modelPath==null||!modelPath.isFile()||!verifiedMachine())throw new IOException("machine launch gate");
   EngineLease lease=EngineLease.tryAcquire();if(lease==null)throw new IOException("engine busy");
   Process p=null;boolean handed=false;
   try{
    long cap=Math.min(HARD,available()-RESERVE);if(cap<=0||!cool()||cancel.get())throw new IOException("machine launch gate");
    List<String> cmd=new ArrayList<>(Arrays.asList("/system/bin/sh","-c","printf 'MMOE_PID %s\\n' \"$$\"; exec \"$@\"","mm-bridge",
-    machineBinary().getAbsolutePath(),"-m",model().getAbsolutePath(),"--mmap","--no-direct-io","--no-repack","--device","none","-ngl","0","--fit","off",
+    machineBinary().getAbsolutePath(),"-m",modelPath.getAbsolutePath(),"--mmap","--no-direct-io","--no-repack","--device","none","-ngl","0","--fit","off",
     "-np","1","--no-warmup","--simple-io","--color","off","--temp","0","--no-context-shift","-c",Integer.toString(ctx),
     "-b",Integer.toString(profile.batch),"-ub",Integer.toString(profile.microbatch),"-t",Integer.toString(profile.threads),"-tb","4",
     "--reasoning",profile.thinking?"on":"off","-n",Integer.toString(profile.tokens)));
@@ -83,7 +85,7 @@ public final class GgufExperiment {
     peak.accumulateAndGet(rss,Math::max);
     if(rss>HARD||field(status,"RssAnon")+field(status,"RssShmem")>cap)throw new IOException("memory cap");
    };
-   MachineTransport t=new MachineTransport(child,ctx,guard,180000,profile.fused,profile.profiling,profile.flat,profile.prefetch);
+   MachineTransport t=new MachineTransport(child,ctx,guard,readyMs,profile.fused,profile.profiling,profile.flat,profile.prefetch);
    MachineOwner owner=new MachineOwner(child,lease,t,key,pid,peak);
    synchronized(machineLock){machine=owner;}reapMachine(owner);handed=true;return owner;
   }finally{
@@ -91,14 +93,15 @@ public final class GgufExperiment {
   }
  }
  public boolean generateSession(String input,RunProfile profile,int ctx,List<HistoryCodec.Turn> history,Listener l){
-  if(profile==null||history==null||l==null||!machineAvailable()||!RunProfile.contextAllowed(ctx))return false;
+  if(profile==null||history==null||l==null||!machineAvailable()||!RunProfile.contextAllowed(ctx)||ctx>maxContext())return false;
+  if(!isOriginal()&&(profile.lookup||profile.fused||profile.flat||profile.prefetch))return false;
   try{MachineTransport.requestBytes(1,profile.tokens,history,input);}catch(IOException e){main.post(()->l.done(false,"问题为空或UTF-8输入超过16KiB"));return false;}
   if(!begin())return false;
   final List<HistoryCodec.Turn> snapshot=new ArrayList<>(history);
   new Thread(()->{
    boolean ok=false;String result="会话未完成，已安全停止";MachineOwner owner=null;
    try{
-    String key=ctx+":"+profile.threads+":"+profile.batch+":"+profile.microbatch+":"+profile.thinking+":"+profile.lookup+":"+profile.fused+":"+profile.profiling+":"+profile.flat+":"+profile.prefetch;
+    String key=activeSha+":"+ctx+":"+profile.threads+":"+profile.batch+":"+profile.microbatch+":"+profile.thinking+":"+profile.lookup+":"+profile.fused+":"+profile.profiling+":"+profile.flat+":"+profile.prefetch;
     owner=machine;
     if(owner!=null&&(!owner.transport.alive()||!owner.profile.equals(key))){
      owner.transport.close();if(!owner.transport.awaitStopped(5000))throw new IOException("old worker");
@@ -106,7 +109,7 @@ public final class GgufExperiment {
      owner=null;
     }
     if(cancel.get()||!ready())throw new IOException("cancel or model unavailable");
-    if(owner==null){state(l,"正在加载CPU本地会话"+(profile.fused?" · IQ2融合实验":""));owner=createMachine(profile,ctx,key);}
+    if(owner==null){state(l,"正在加载CPU本地会话"+(profile.fused?" · IQ2融合实验":""));owner=createMachineFor(model(),profile,ctx,key,180000);}
     else state(l,"复用本地会话，正在计算");
     ProcCounters before=null;try{before=procSample(owner.pid);}catch(Exception unavailable){}
     final boolean[] thought={false},answer={false};
@@ -127,14 +130,158 @@ public final class GgufExperiment {
 
  private static final long GIB=1024L*1024*1024, RESERVE=GIB+GIB/2, HARD=6*GIB;
  private static final String RUNNER_SHA="632a549d9d644616214aeb47d15b07608ebcbb4d55bc4768e69ea105ef4289ff";
- public GgufExperiment(Context c){context=c.getApplicationContext();}
+ public GgufExperiment(Context c){
+  context=c.getApplicationContext();
+  try{String saved=catalog().getString("active",GgufCore.MODEL_SHA);if(GgufCore.MODEL_SHA.equals(saved)||record(saved)!=null)activeSha=saved;}catch(ClassCastException ignored){}
+ }
+ private SharedPreferences catalog(){return context.getSharedPreferences("gguf-catalog-v1",0);}
  private File dir(){return new File(context.getFilesDir(),"gguf-v2");}
- private File model(){return new File(dir(),GgufCore.MODEL_NAME);}
+ private File originalFile(){return new File(dir(),GgufCore.MODEL_NAME);}
+ private File slotsDir()throws IOException{
+  File root=dir().getCanonicalFile(),d=new File(root,"slots");
+  if(!d.getCanonicalFile().equals(d))throw new IOException("slot directory");
+  return d;
+ }
+ private File slotFile(String sha)throws IOException{
+  if(!GgufSlot.validSha(sha)||GgufCore.MODEL_SHA.equals(sha))throw new IOException("slot id");
+  File d=slotsDir().getCanonicalFile(),f=new File(d,sha+".gguf");
+  if(!f.getCanonicalFile().equals(f))throw new IOException("slot path");
+  return f;
+ }
+ private File model()throws IOException{return isOriginal()?originalFile():slotFile(activeSha);}
+ private GgufSlot record(String sha){
+  if(!GgufSlot.validSha(sha)||GgufCore.MODEL_SHA.equals(sha))return null;
+  try{GgufSlot r=GgufSlot.decode(catalog().getString("slot_"+sha,null));return r!=null&&r.sha.equals(sha)?r:null;}catch(ClassCastException e){return null;}
+ }
+ private boolean matches(GgufSlot r){
+  try{File f=slotFile(r.sha);return f.isFile()&&f.length()==r.bytes&&f.lastModified()==r.mtime;}catch(Exception e){return false;}
+ }
+ private boolean slotReady(String sha){
+  GgufSlot r=record(sha);if(r==null||!matches(r)||!machineAvailable())return false;
+  try{return r.readyFor(machineDigest());}catch(IOException e){return false;}
+ }
+ public String modelSha(){return activeSha;}
+ public boolean isOriginal(){return GgufCore.MODEL_SHA.equals(activeSha);}
+ public long maxContext(){GgufSlot r=isOriginal()?null:record(activeSha);return Math.min(8192L,r==null?8192L:r.context);}
+ public String modelLabel(){return isOriginal()?"Gemma 4 26B · 原模型":"Gemma 4 26B · "+activeSha.substring(0,8);}
+ public List<GgufSlot> listSlots(){
+  List<GgufSlot> out=new ArrayList<>();
+  for(String k:catalog().getAll().keySet()){if(!k.startsWith("slot_"))continue;GgufSlot r=record(k.substring(5));if(r!=null)out.add(r);}
+  out.sort(Comparator.comparing(x->x.sha));return out;
+ }
+ public boolean slotUsable(String sha){return slotReady(sha);}
+ public boolean slotCanValidate(String sha){GgufSlot r=record(sha);return r!=null&&matches(r)&&machineAvailable();}
+ public String slotStatus(String sha){
+  GgufSlot r=record(sha);if(r==null||!matches(r))return "文件缺失或已改动";
+  if(slotReady(sha))return "短推理通过";
+  return r.runnerSha.isEmpty()?"结构确认 · 待真机测试":"引擎已升级 · 需重新测试";
+ }
+ public GgufLocalSettings loadLocalSettings(boolean machineReady){
+  String raw=null;try{raw=context.getSharedPreferences("gguf-profiles",0).getString(GgufLocalSettings.key(activeSha),null);}catch(ClassCastException ignored){}
+  return GgufLocalSettings.decode(raw,machineReady,maxContext());
+ }
+ public void saveLocalSettings(int threads,int ctx,int output,boolean thinking,boolean prefillLarge,boolean machineReady){
+  GgufLocalSettings v=GgufLocalSettings.validated(threads,ctx,output,thinking,prefillLarge,machineReady,maxContext());
+  context.getSharedPreferences("gguf-profiles",0).edit().putString(GgufLocalSettings.key(activeSha),v.encode()).apply();
+ }
  public boolean ready(){
-  File f=model();long verified=context.getSharedPreferences("gguf-v2",0).getLong("verified_mtime",-1);
+  if(!isOriginal())return slotReady(activeSha);
+  File f=originalFile();long verified=context.getSharedPreferences("gguf-v2",0).getLong("verified_mtime",-1);
   return f.isFile()&&f.length()==GgufCore.MODEL_BYTES&&f.lastModified()==verified;
  }
- public boolean hasLocalFile(){return model().isFile();}
+ public boolean hasLocalFile(){return isOriginal()&&originalFile().isFile();}
+ private void closeForTransition()throws Exception{
+  MachineOwner old=machine;if(old==null){if(process!=null&&process.isAlive())throw new IOException("old process");return;}
+  old.transport.close();if(!old.transport.awaitStopped(5000))throw new IOException("old worker");
+  synchronized(machineLock){if(machine==old)machine=null;if(process==old.child)process=null;old.lease.close();}
+ }
+ public boolean selectModel(String sha,Listener l){
+  if(l==null||!GgufSlot.validSha(sha)||(!GgufCore.MODEL_SHA.equals(sha)&&!slotReady(sha))||!begin())return false;
+  new Thread(()->{boolean ok=false;String result="切换失败，原模型保留";try{
+   closeForTransition();if(cancel.get())throw new IOException("cancel");
+   if(!GgufCore.MODEL_SHA.equals(sha)&&!slotReady(sha))throw new IOException("not ready");
+   if(!catalog().edit().putString("active",sha).commit())throw new IOException("selection receipt");
+   activeSha=sha;ok=true;result="已切换模型；旧KV已释放";
+  }catch(Exception ignored){}finally{finish(l,ok,result);}},"gguf-select").start();return true;
+ }
+ public boolean importVariant(Uri uri,String expected,Listener l){
+  final String want;try{want=GgufSlot.normalizedExpected(expected);}catch(IllegalArgumentException e){return false;}
+  if(uri==null||!"content".equals(uri.getScheme())||l==null||!machineAvailable()||!begin())return false;
+  new Thread(()->{
+   EngineLease lease=null;File stage=null,published=null;boolean ok=false;String result="候选导入失败；原模型未改动";
+   try{
+    closeForTransition();if(cancel.get())throw new InterruptedIOException();
+    lease=EngineLease.tryAcquire();if(lease==null)throw new IOException("engine busy");
+    if(listSlots().size()>=GgufSlot.MAX_SLOTS){result="候选槽已满，未修改文件";return;}
+    File d=slotsDir();if(!d.isDirectory()&&!d.mkdirs())throw new IOException("directory");
+    if(d.getUsableSpace()<GgufSlot.MIN_BYTES+GgufSlot.RESERVE){result="空间不足；须保留5GiB";return;}
+    stage=File.createTempFile("candidate-",".part",d);state(l,"正在本地复制并计算候选SHA-256");
+    GgufSlot.CopyResult copied;
+    try(InputStream in=context.getContentResolver().openInputStream(uri)){
+     if(in==null)throw new IOException("provider");importing=in;
+     copied=GgufSlot.copyToStage(in,stage,want,()->cancel.get(),d::getUsableSpace,n->main.post(()->l.progress(n)));
+    }finally{importing=null;}
+    if(cancel.get())throw new InterruptedIOException();
+    if(GgufCore.MODEL_SHA.equals(copied.sha)){result="与原模型SHA相同，请使用原模型入口；未重复保存";return;}
+    GgufSlot old=record(copied.sha);
+    if(old!=null&&matches(old)){ok=true;result="候选已存在；未重复保存";return;}
+    GgufCompatibility.Report report;
+    try(InputStream in=new BufferedInputStream(new FileInputStream(stage))){importing=in;report=GgufCompatibility.inspect(in,copied.bytes);}
+    catch(IOException incompatible){String reason=incompatible.getMessage();result="候选结构未通过"+(reason!=null&&reason.startsWith("GGUF preflight: ")?" · "+reason.substring(16):"")+"；未修改原模型";return;}
+    finally{importing=null;}
+    state(l,"GGUF结构确认；等待独立真机短推理");
+    File dest=slotFile(copied.sha);
+    if(cancel.get())throw new InterruptedIOException();
+    if(dest.exists()){
+     // Recover a crash-orphan only after exact SHA and length against same user-selected bytes.
+     if(!dest.isFile()||dest.length()!=copied.bytes){result="同名槽内容无效；未覆盖任何文件";return;}
+     state(l,"核验同SHA旧槽；不覆盖原文件");
+     try(InputStream in=new FileInputStream(dest)){importing=in;
+      GgufSlot.CopyResult verified=GgufSlot.copyBounded(in,new OutputStream(){public void write(int x){}public void write(byte[] x,int o,int n){}},copied.bytes,copied.sha,()->cancel.get(),()->Long.MAX_VALUE,0,n->{});
+      if(verified.bytes!=copied.bytes)throw new IOException("orphan size");
+     }finally{importing=null;}
+     if(cancel.get()||!dest.setWritable(false,true))throw new IOException("orphan changed");
+    }else{
+     if(!stage.setWritable(false,true))throw new IOException("staged file");
+     java.nio.file.Files.move(stage.toPath(),dest.toPath());stage=null;published=dest;
+    }
+    GgufSlot r=new GgufSlot(copied.sha,copied.bytes,dest.lastModified(),report.context,report.exactExperimentalShapesAndTypes,!want.isEmpty(),"");
+    if(!matches(r)||!catalog().edit().putString("slot_"+r.sha,r.encode()).commit())throw new IOException("slot receipt");
+    published=null;ok=true;result="候选结构确认；请在模型菜单点击短推理验证，尚不可运行";
+   }catch(Exception e){if(cancel.get())result="已取消；未修改原模型";else if("SHA-256 mismatch".equals(e.getMessage()))result="候选SHA-256与预期不符；未保存";else if("size/disk bound".equals(e.getMessage())||"disk reserve".equals(e.getMessage()))result="候选超过大小/磁盘保留门禁；未保存";}
+   finally{if(stage!=null)stage.delete();if(published!=null)published.delete();if(lease!=null)lease.close();finish(l,ok,result);}
+  },"gguf-slot-import").start();return true;
+ }
+ public boolean validateVariant(String sha,Listener l){
+  GgufSlot first=record(sha);
+  if(l==null||first==null||!matches(first)||!machineAvailable()||!begin())return false;
+  new Thread(()->{
+   MachineOwner owner=null;boolean ok=false;String result="短推理未通过；候选保持禁用";
+   try{
+    closeForTransition();if(cancel.get())throw new InterruptedIOException();
+    GgufSlot r=record(sha);if(r==null||!matches(r))throw new IOException("slot changed");
+    if(Build.VERSION.SDK_INT<34||available()<4*GIB||!cool()){result="内存不足或热状态升高；稍后测试";return;}
+    String runner=machineDigest();r=r.clearSmoke();
+    if(!catalog().edit().putString("slot_"+sha,r.encode()).commit())throw new IOException("receipt");
+    result="候选原生加载未通过或资源保护停止；保持禁用";
+    state(l,"真机加载候选 · CPU6T/512ctx");
+    RunProfile p=new RunProfile(6,64,false,false);
+    long start=SystemClock.elapsedRealtime();
+    owner=createMachineFor(slotFile(sha),p,512,"SMOKE:"+sha,120000);
+    result="候选已加载，但完整固定短问未通过；保持禁用";
+    state(l,"候选已原生加载；仅本地固定短问验证");
+    long remaining=Math.min(60000L,180000L-(SystemClock.elapsedRealtime()-start));
+    if(remaining<=0)throw new IOException("smoke deadline");
+    MachineTransport.Result smoke=owner.transport.request(Collections.emptyList(),"Reply with exactly the digit 1, no other text.",64,remaining,(ch,t)->{});
+    boolean accepted=GgufSlot.smokeAccepted(smoke.answer,smoke.thinking,smoke.generated,smoke.truncated);
+    closeForTransition();owner=null;
+    if(cancel.get()||!accepted||!matches(r)||!runner.equals(machineDigest()))throw new IOException("smoke");
+    if(!catalog().edit().putString("slot_"+sha,r.afterSmoke(runner).encode()).commit())throw new IOException("receipt");
+    ok=true;result="候选通过本机加载及完整短问；可以手动选择";
+   }catch(Exception e){if(cancel.get())result="已取消；候选未启用";}
+   finally{if(owner!=null)owner.transport.close();finish(l,ok,result);}
+  },"gguf-slot-smoke").start();return true;
+ }
  public boolean busy(){return busy.get();}
  private void state(Listener l,String s){main.post(new Runnable(){public void run(){l.state(s);}});}
  private void finish(Listener l,boolean ok,String s){busy.set(false);main.post(new Runnable(){public void run(){l.done(ok,s);}});}
@@ -144,7 +291,7 @@ public final class GgufExperiment {
  }
  private boolean begin(){if(!busy.compareAndSet(false,true))return false;cancel.set(false);return true;}
  public boolean importModel(Uri uri,Listener l){
-  if(uri==null||!"content".equals(uri.getScheme())||!begin())return false;
+  if(uri==null||!"content".equals(uri.getScheme())||!isOriginal()||!begin())return false;
   new Thread(new Runnable(){public void run(){
    EngineLease lease=EngineLease.tryAcquire();File stage=null;
    if(lease==null){finish(l,false,"其他推理任务正在运行");return;}
@@ -152,7 +299,7 @@ public final class GgufExperiment {
    try{
     File d=dir();if(!d.isDirectory()&&!d.mkdirs())throw new IOException("directory");
     if(ready()){ok=true;result="已验证，无需重复导入";return;}
-    if(model().exists()){result="已有文件；请点重新校验，不覆盖原文件";return;}
+    if(originalFile().exists()){result="已有文件；请点重新校验，不覆盖原文件";return;}
     if(d.getUsableSpace()<GgufCore.MODEL_BYTES+GgufCore.DISK_RESERVE){result="空间不足：导入后须保留5GiB";return;}
     stage=File.createTempFile("import-",".part",d);
     state(l,"正在本地复制并校验 SHA-256");
@@ -164,9 +311,9 @@ public final class GgufExperiment {
     }finally{importing=null;}
     if(cancel.get())throw new InterruptedIOException();
     if(!stage.setWritable(false,true))throw new IOException("readonly file");
-    if(!stage.renameTo(model()))throw new IOException("rename");
+    if(!stage.renameTo(originalFile()))throw new IOException("rename");
     stage=null;
-    if(!context.getSharedPreferences("gguf-v2",0).edit().putLong("verified_mtime",model().lastModified()).commit())throw new IOException("verification receipt");
+    if(!context.getSharedPreferences("gguf-v2",0).edit().putLong("verified_mtime",originalFile().lastModified()).commit())throw new IOException("verification receipt");
     ok=true;result="Gemma4 GGUF 完整SHA-256校验通过";
    }catch(Exception e){if(cancel.get())result="已停止导入；原文件未修改";}
    finally{if(stage!=null)stage.delete();lease.close();finish(l,ok,result);}
@@ -181,9 +328,9 @@ public final class GgufExperiment {
    try{
     state(l,"正在重新校验现有私有文件");
     final long[] last={0};
-    GgufCore.verifyModel(model(),new java.util.function.BooleanSupplier(){public boolean getAsBoolean(){return cancel.get();}},new java.util.function.LongConsumer(){public void accept(long n){if(n-last[0]>=64L*1024*1024||n==GgufCore.MODEL_BYTES){last[0]=n;main.post(new Runnable(){public void run(){l.progress(n);}});}}});
+    GgufCore.verifyModel(originalFile(),new java.util.function.BooleanSupplier(){public boolean getAsBoolean(){return cancel.get();}},new java.util.function.LongConsumer(){public void accept(long n){if(n-last[0]>=64L*1024*1024||n==GgufCore.MODEL_BYTES){last[0]=n;main.post(new Runnable(){public void run(){l.progress(n);}});}}});
     if(cancel.get())throw new InterruptedIOException();
-    if(!context.getSharedPreferences("gguf-v2",0).edit().putLong("verified_mtime",model().lastModified()).commit())throw new IOException("receipt");
+    if(!context.getSharedPreferences("gguf-v2",0).edit().putLong("verified_mtime",originalFile().lastModified()).commit())throw new IOException("receipt");
     ok=true;result="现有模型SHA-256校验通过";
    }catch(Exception e){if(cancel.get())result="已停止校验";}
    finally{lease.close();finish(l,ok,result);}
@@ -236,7 +383,7 @@ public final class GgufExperiment {
  public boolean generate(String input,RunProfile profile,Listener l){
   final String prompt;
   try{prompt=GgufCore.safePrompt(input);}catch(Exception e){main.post(new Runnable(){public void run(){l.done(false,"问题须为单段、最多256 UTF-8字节");}});return false;}
-  if(profile==null||!begin())return false;
+  if(profile==null||!isOriginal()||!begin())return false;
   new Thread(new Runnable(){public void run(){
    EngineLease lease=EngineLease.tryAcquire();File promptFile=null;Process p=null;
    if(lease==null){finish(l,false,"其他推理任务正在运行");return;}
@@ -252,7 +399,7 @@ public final class GgufExperiment {
     try(FileOutputStream f=new FileOutputStream(promptFile)){f.write(prompt.getBytes(StandardCharsets.UTF_8));}
     if(cancel.get())return;
     if(available()<4*GIB||!cool()||field(new File("/proc/self/status"),"VmRSS")>=HARD){result="启动前安全门禁未通过";return;}
-    List<String> cmd=new ArrayList<>(Arrays.asList(bin.getAbsolutePath(),"-m",model().getAbsolutePath(),"-f",promptFile.getAbsolutePath(),
+    List<String> cmd=new ArrayList<>(Arrays.asList(bin.getAbsolutePath(),"-m",originalFile().getAbsolutePath(),"-f",promptFile.getAbsolutePath(),
       "--mmap","--no-direct-io","--no-repack","--device","none","-ngl","0","--fit","off",
       "-np","1","--no-warmup","--single-turn","--simple-io","--color","off","--show-timings","--perf","--temp","0"));
     cmd.addAll(profile.args());

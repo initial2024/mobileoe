@@ -8,19 +8,25 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.ui.platform.LocalContext
 
 enum class Screen { CHAT, MODELS, SETTINGS, BENCHMARK, GGUF_EXPERIMENT }
 
 @Composable
 fun AppRoot() {
-    var screen by rememberSaveable { mutableStateOf(Screen.CHAT) }
+    val context = LocalContext.current
+    val home = context.getSharedPreferences("local-home",0)
+    val initial = try { if (home.getString("backend","pte") == "gguf") Screen.GGUF_EXPERIMENT else Screen.CHAT } catch (_: ClassCastException) { Screen.CHAT }
+    var screen by rememberSaveable { mutableStateOf(initial) }
+    fun openGguf() { home.edit().putString("backend","gguf").apply(); screen = Screen.GGUF_EXPERIMENT }
+    fun openPte() { home.edit().putString("backend","pte").apply(); screen = Screen.CHAT }
     val request by Nav.request.collectAsStateWithLifecycle()
 
     // other screens can ask for a screen switch through Nav.go(...)
     LaunchedEffect(request) {
         val r = request
         if (r != null) {
-            screen = r
+            if (r == Screen.GGUF_EXPERIMENT) openGguf() else screen = r
             Nav.consume()
         }
     }
@@ -32,11 +38,12 @@ fun AppRoot() {
     when (screen) {
         Screen.CHAT -> ChatScreen(
             onOpenModels = { screen = Screen.MODELS },
-            onOpenSettings = { screen = Screen.SETTINGS }
+            onOpenSettings = { screen = Screen.SETTINGS },
+            onOpenGguf = { openGguf() }
         )
         Screen.MODELS -> ModelsScreen(onBack = { screen = Screen.CHAT })
         Screen.SETTINGS -> SettingsScreen(onBack = { screen = Screen.CHAT })
         Screen.BENCHMARK -> BenchmarkScreen(onBack = { screen = Screen.MODELS })
-        Screen.GGUF_EXPERIMENT -> GgufExperimentScreen(onBack = { screen = Screen.MODELS })
+        Screen.GGUF_EXPERIMENT -> GgufExperimentScreen(onBack = { screen = Screen.MODELS }, onOpenPte = { openPte() })
     }
 }

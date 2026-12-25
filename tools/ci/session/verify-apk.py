@@ -37,7 +37,7 @@ def apk(path,aapt):
         names=z.namelist()
         assert any(n.startswith('classes') and n.endswith('.dex') for n in names)
         dex=b''.join(z.read(n) for n in names if re.fullmatch(r'classes(?:[0-9]+)?\.dex',n))
-        assert all(mark in dex for mark in [b'--swa-full',b'prior_prompt_common',b'prior_prompt_tokens',b'UserBubble',b'AssistantBubble',b'MOBILEMOE_IQ2_FUSED',b'iq2_fused',b'ngram-simple',b'setText'])
+        assert all(mark in dex for mark in [b'--swa-full',b'prior_prompt_common',b'prior_prompt_tokens',b'UserBubble',b'AssistantBubble',b'MOBILEMOE_IQ2_FUSED',b'iq2_fused',b'ngram-simple',b'setText',b'gguf-catalog-v1',b'gguf_profile_v1_',b'gguf-conversation-v1-',b'local-home',b'Reply with exactly the digit 1'])
         print('PASS compiled DEX full-SWA guard, raw prefix receipts and separate bubble markers')
         assert all(n.startswith('lib/arm64-v8a/') for n in names if n.startswith('lib/') and n.endswith('.so'))
         assert not any(n.lower().endswith(('.gguf','.pte','.ptd','.safetensors')) for n in names)
@@ -63,7 +63,7 @@ def apk(path,aapt):
             assert 'assets/gguf/'+n in names,n
     badging=subprocess.check_output([aapt,'dump','badging',path],text=True)
     assert "package: name='app.mobilemoe.chat.v2research'" in badging,badging[:2000]
-    assert "versionCode='5'" in badging and "versionName='2.5.0-research.1'" in badging
+    assert "versionCode='6'" in badging and "versionName='2.6.0-research.1'" in badging
     assert "native-code: 'arm64-v8a'" in badging
     perms=subprocess.check_output([aapt,'dump','permissions',path],text=True)
     assert 'android.permission.INTERNET' not in perms and 'android.permission.RECORD_AUDIO' not in perms,perms

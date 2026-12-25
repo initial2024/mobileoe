@@ -104,7 +104,7 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit) {
+fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit, onOpenGguf: () -> Unit) {
     val context = LocalContext.current
     val app = remember { context.moe }
     val controller = app.controller
@@ -239,6 +239,7 @@ fun ChatScreen(onOpenModels: () -> Unit, onOpenSettings: () -> Unit) {
                         }
                     },
                     actions = {
+                        TextButton(onClick = onOpenGguf, enabled = !generating && !voiceChat) { Text("GGUF") }
                         IconButton(onClick = { controller.newChat() }) {
                             Icon(Icons.Default.Add, contentDescription = "新对话")
                         }

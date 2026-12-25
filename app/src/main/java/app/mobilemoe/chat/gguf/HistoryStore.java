@@ -6,7 +6,12 @@ import java.util.*;
 /** Opt-in on explicit save/load/delete only. Private app data, no auto-upload. */
 public final class HistoryStore {
  private final AtomicFile file;
- public HistoryStore(Context c){file=new AtomicFile(new File(c.getFilesDir(),"gguf-conversation-v1"));}
+ public HistoryStore(Context c){this(c,GgufCore.MODEL_SHA);}
+ public HistoryStore(Context c,String sha){
+  if(!GgufSlot.validSha(sha))throw new IllegalArgumentException("model sha");
+  String name=GgufCore.MODEL_SHA.equals(sha)?"gguf-conversation-v1":"gguf-conversation-v1-"+sha;
+  file=new AtomicFile(new File(c.getFilesDir(),name));
+ }
  public synchronized boolean exists(){return file.getBaseFile().isFile();}
  public synchronized void save(List<HistoryCodec.Turn> turns)throws IOException{
   byte[] bytes=HistoryCodec.encode(turns);FileOutputStream out=file.startWrite();

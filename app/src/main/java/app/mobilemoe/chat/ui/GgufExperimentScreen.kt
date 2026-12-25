@@ -86,15 +86,18 @@ import kotlinx.coroutines.withContext
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable fun GgufExperimentScreen(onBack: () -> Unit) {
+@Composable fun GgufExperimentScreen(onBack: () -> Unit, onOpenPte: () -> Unit) {
     val context = LocalContext.current
     val experiment = remember(context) { GgufExperiment(context.applicationContext) }
-    val store = remember(context) { HistoryStore(context.applicationContext) }
+    var selectedSha by remember(experiment) { mutableStateOf(experiment.modelSha()) }
+    val store = remember(context, selectedSha) { HistoryStore(context.applicationContext, selectedSha) }
+    var slots by remember(experiment) { mutableStateOf(experiment.listSlots()) }
     val turns = remember { mutableStateListOf<HistoryCodec.Turn>() }
     val scope = rememberCoroutineScope()
     val list = rememberLazyListState()
     val machineReady = remember(experiment) { experiment.machineAvailable() }
-    var ctx by remember { mutableStateOf(512) }
+    val initial = remember(experiment) { experiment.loadLocalSettings(machineReady) }
+    var ctx by remember { mutableStateOf(initial.context) }
     var ready by remember { mutableStateOf(experiment.ready()) }
     var busy by remember { mutableStateOf(false) }
     var storageBusy by remember { mutableStateOf(false) }
@@ -104,10 +107,10 @@ import kotlinx.coroutines.withContext
     var prompt by remember { mutableStateOf("") }
     var activeQuestion by remember { mutableStateOf("") }
     var reply by remember { mutableStateOf("") }
-    var threads by remember { mutableStateOf(6) }
-    var tokens by remember { mutableStateOf(128) }
-    var thinking by remember { mutableStateOf(false) }
-    var prefillLarge by remember { mutableStateOf(false) }
+    var threads by remember { mutableStateOf(initial.threads) }
+    var tokens by remember { mutableStateOf(initial.output) }
+    var thinking by remember { mutableStateOf(initial.thinking) }
+    var prefillLarge by remember { mutableStateOf(initial.prefillLarge) }
     var lookup by remember { mutableStateOf(false) }
     var fused by remember { mutableStateOf(false) }
     var profiling by remember { mutableStateOf(false) }
@@ -117,7 +120,16 @@ import kotlinx.coroutines.withContext
     var menu by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf<String?>(null) }
     var disposed by remember { mutableStateOf(false) }
+    var modelMenu by remember { mutableStateOf(false) }
+    var candidateDialog by remember { mutableStateOf(false) }
+    var candidateExpected by remember { mutableStateOf("") }
+    var variantWorking by remember { mutableStateOf(false) }
+    var switchTarget by remember { mutableStateOf<String?>(null) }
+    var pteConfirm by remember { mutableStateOf(false) }
+    val original = selectedSha == GgufCore.MODEL_SHA
+    val experimental = machineReady && original
     val locked = busy || storageBusy
+    fun saveStableSettings() { experiment.saveLocalSettings(threads, ctx, tokens, thinking, prefillLarge, machineReady) }
     val listener = remember(experiment) {
         object : GgufExperiment.Listener {
             override fun state(text: String) { if (!disposed) status = text }
@@ -125,9 +137,19 @@ import kotlinx.coroutines.withContext
             override fun delta(text: String) { if (!disposed) reply += text }
             override fun done(ok: Boolean, text: String) {
                 if (!disposed) {
-                    busy = false; ready = experiment.ready()
+                    val wasVariantWork = variantWorking
+                    busy = false; variantWorking = false; ready = experiment.ready(); slots = experiment.listSlots()
+                    val actual = experiment.modelSha()
+                    if (actual != selectedSha) {
+                        selectedSha = actual
+                        turns.clear(); activeQuestion = ""; reply = ""; prompt = ""
+                        val loaded = experiment.loadLocalSettings(machineReady)
+                        threads = loaded.threads; ctx = loaded.context; tokens = loaded.output
+                        thinking = loaded.thinking; prefillLarge = loaded.prefillLarge
+                        lookup = false; fused = false; flat = false; profiling = false; prefetch = false
+                    }
                     status = (if (ok) "结束：" else "未完成：") + text
-                    if (ok && activeQuestion.isNotEmpty() && reply.isNotEmpty()) {
+                    if (ok && !wasVariantWork && activeQuestion.isNotEmpty() && reply.isNotEmpty()) {
                         if (turns.size >= HistoryCodec.MAX_TURNS) { status = "本次记录已满，请保存或移除记录"; return }
                         val completed = HistoryCodec.Turn(activeQuestion, reply, text.contains("达到生成限制"))
                         turns.add(completed)
@@ -143,6 +165,41 @@ import kotlinx.coroutines.withContext
             if (!busy) status = "其他任务正在运行"
         }
     }
+    val variantPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null && !locked) {
+            progressBytes = 0L; variantWorking = true
+            busy = experiment.importVariant(uri, candidateExpected, listener)
+            if (!busy) { variantWorking = false; status = "候选导入未启动" }
+        }
+    }
+    if (candidateDialog) AlertDialog(
+        onDismissRequest = { candidateDialog = false },
+        title = { Text("导入本机 Gemma 4 26B GGUF") },
+        text = { Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("只读取你选择的本地单文件，结构确认后还须独立真机短推理。不会替换原模型。")
+            OutlinedTextField(value = candidateExpected, onValueChange = { candidateExpected = it.take(80) },
+                label = { Text("来源提供的 SHA-256（可选）") }, singleLine = true)
+            Text("没有预期 SHA 时只计算本机指纹，不能证明来源。", style = MaterialTheme.typography.labelSmall)
+        } },
+        confirmButton = { TextButton(enabled = candidateExpected.isBlank() || candidateExpected.trim().matches(Regex("[0-9a-fA-F]{64}")),
+            onClick = { candidateDialog = false; variantPicker.launch(arrayOf("application/octet-stream", "*/*")) }) { Text("选择本机文件") } },
+        dismissButton = { TextButton(onClick = { candidateDialog = false }) { Text("取消") } }
+    )
+    if (pteConfirm) AlertDialog(onDismissRequest = { pteConfirm = false }, title = { Text("切换PTE首页？") },
+        text = { Text("当前未保存聊天将清空，已保存记录及模型文件保留。") },
+        confirmButton = { TextButton(onClick = { pteConfirm = false; experiment.cancel(); onOpenPte() }) { Text("确认") } },
+        dismissButton = { TextButton(onClick = { pteConfirm = false }) { Text("取消") } })
+    if (switchTarget != null) AlertDialog(
+        onDismissRequest = { switchTarget = null },
+        title = { Text("切换本机模型？") },
+        text = { Text("释放旧KV，清空本次未保存聊天；各模型已保存记录与文件保留。") },
+        confirmButton = { TextButton(onClick = {
+            val target = switchTarget!!; switchTarget = null; progressBytes = 0L; variantWorking = true
+            busy = experiment.selectModel(target, listener)
+            if (!busy) { variantWorking = false; status = "切换未启动" }
+        }) { Text("确认切换") } },
+        dismissButton = { TextButton(onClick = { switchTarget = null }) { Text("取消") } }
+    )
     val owner = LocalLifecycleOwner.current
     DisposableEffect(owner, experiment) {
         disposed = false
@@ -196,6 +253,32 @@ import kotlinx.coroutines.withContext
                         }
                     }
                 }
+                Box {
+                    TextButton(onClick = { modelMenu = true }, enabled = !locked) { Text("模型") }
+                    DropdownMenu(expanded = modelMenu, onDismissRequest = { modelMenu = false }) {
+                        DropdownMenuItem(text = { Text(if (original) "✓ 原 Gemma 4 26B" else "原 Gemma 4 26B") },
+                            onClick = { modelMenu = false; if (!original) switchTarget = GgufCore.MODEL_SHA })
+                        slots.forEach { slot ->
+                            val usable = experiment.slotUsable(slot.sha)
+                            val testable = experiment.slotCanValidate(slot.sha)
+                            val label = (if (selectedSha == slot.sha) "✓ " else "") + "Gemma 26B " + slot.sha.take(8)
+                            DropdownMenuItem(text = { Column { Text(label)
+                                Text(experiment.slotStatus(slot.sha) + (if (slot.expectedHashMatched) " · 预期SHA匹配" else " · 来源未核验"),
+                                    style = MaterialTheme.typography.labelSmall)
+                                if (!usable && testable) Text("点击启动独立短推理", style = MaterialTheme.typography.labelSmall)
+                            } }, enabled = usable || testable, onClick = {
+                                modelMenu = false
+                                if (usable) { if (selectedSha != slot.sha) switchTarget = slot.sha }
+                                else { progressBytes = 0L; variantWorking = true; busy = experiment.validateVariant(slot.sha, listener)
+                                    if (!busy) { variantWorking = false; status = "候选文件无效或测试未启动" } }
+                            })
+                        }
+                        DropdownMenuItem(text = { Text("导入本机 GGUF 候选") }, enabled = machineReady,
+                            onClick = { modelMenu = false; candidateExpected = ""; candidateDialog = true })
+                        HorizontalDivider()
+                        DropdownMenuItem(text = { Text("切换 PTE 首页") }, onClick = { modelMenu = false; pteConfirm = true })
+                    }
+                }
                 TextButton(onClick = { options = !options }, enabled = !locked) { Text("参数") }
             })
     }) { padding ->
@@ -204,7 +287,7 @@ import kotlinx.coroutines.withContext
             ElevatedCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(if (ready) "Gemma 4 · 已校验" else "Gemma 4 · 待导入", fontWeight = FontWeight.SemiBold)
+                        Text(experiment.modelLabel() + if (ready) " · 可用" else " · 未就绪", fontWeight = FontWeight.SemiBold)
                         Text("CPU · " + threads + "T · " + ctx + "ctx", style = MaterialTheme.typography.labelSmall)
                     }
                     Text(status.substringBefore('\n'), style = MaterialTheme.typography.bodySmall)
@@ -214,7 +297,7 @@ import kotlinx.coroutines.withContext
                     }
                 }
             }
-            if (!ready) {
+            if (!ready && original) {
                 Text("选择本机固定 GGUF；导入需约9.30GB并保留5GiB。")
                 Button(onClick = {
                     if (experiment.hasLocalFile()) { progressBytes = 0; busy = experiment.verifyExisting(listener) }
@@ -222,35 +305,46 @@ import kotlinx.coroutines.withContext
                 }, enabled = !locked, modifier = Modifier.fillMaxWidth()) {
                     Text(if (experiment.hasLocalFile()) "重新校验" else "导入 GGUF")
                 }
-                if (progressBytes > 0L) Text((progressBytes / 1024 / 1024).toString() + " / " +
+                if (!variantWorking && progressBytes > 0L) Text((progressBytes / 1024 / 1024).toString() + " / " +
                     (GgufCore.MODEL_BYTES / 1024 / 1024) + " MiB")
             }
+            if (!ready && !original) {
+                Text(experiment.slotStatus(selectedSha))
+                Button(enabled = !locked && experiment.slotCanValidate(selectedSha), onClick = {
+                    progressBytes = 0L; variantWorking = true; busy = experiment.validateVariant(selectedSha, listener)
+                    if (!busy) { variantWorking = false; status = "候选无法启动测试" }
+                }) { Text("短推理验证") }
+            }
+            if (variantWorking && progressBytes > 0L) Text("候选本地复制 " + (progressBytes / 1024 / 1024) + " MiB")
             if (options) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(4,6,8).forEach { t -> FilterChip(selected = threads == t, onClick = { threads = t }, label = { Text("$t 线程") }, enabled = !locked) }
+                    listOf(4,6,8).forEach { t -> FilterChip(selected = threads == t, onClick = { threads = t; saveStableSettings() }, label = { Text("$t 线程") }, enabled = !locked) }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    (if (machineReady) listOf(64,128,256) else listOf(64,128)).forEach { n -> FilterChip(selected = tokens == n, onClick = { tokens = n }, label = { Text("$n Token") }, enabled = !locked) }
+                    (if (machineReady) listOf(64,128,256) else listOf(64,128)).forEach { n -> FilterChip(selected = tokens == n, onClick = { tokens = n; saveStableSettings() }, label = { Text("$n Token") }, enabled = !locked) }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChip(selected = !prefillLarge, onClick = { prefillLarge = false }, label = { Text("预填16/8") }, enabled = !locked)
-                    FilterChip(selected = prefillLarge, onClick = { prefillLarge = true }, label = { Text("预填32/16") }, enabled = !locked)
+                    FilterChip(selected = !prefillLarge, onClick = { prefillLarge = false; saveStableSettings() }, label = { Text("预填16/8") }, enabled = !locked)
+                    FilterChip(selected = prefillLarge, onClick = { prefillLarge = true; saveStableSettings() }, label = { Text("预填32/16") }, enabled = !locked)
                 }
                 if (machineReady) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(512,1024,2048).forEach { c -> FilterChip(selected = ctx == c, onClick = { experiment.cancel(); ctx = c }, label = { Text("$c 上下文") }, enabled = !locked) }
+                    listOf(512,1024,2048).filter { it.toLong() <= experiment.maxContext() }.forEach { c -> FilterChip(selected = ctx == c, onClick = { experiment.cancel(); ctx = c; saveStableSettings() }, label = { Text("$c 上下文") }, enabled = !locked) }
                 }
                 if (machineReady) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(4096,8192).forEach { c -> FilterChip(selected = ctx == c, onClick = { experiment.cancel(); ctx = c }, label = { Text("$c 实验") }, enabled = !locked) }
+                        listOf(4096,8192).filter { it.toLong() <= experiment.maxContext() }.forEach { c -> FilterChip(selected = ctx == c, onClick = { experiment.cancel(); ctx = c; saveStableSettings() }, label = { Text("$c 实验") }, enabled = !locked) }
                     }
+                    if (experimental) {
                     FilterChip(selected = lookup, onClick = { experiment.cancel(); lookup = !lookup; if (lookup) { fused = false; flat = false; prefetch = false } }, label = { Text("N-gram 推测（实验）") }, enabled = !locked)
                     FilterChip(selected = fused, onClick = { experiment.cancel(); fused = !fused; if (fused) { lookup = false; flat = false; prefetch = false } }, label = { Text("IQ2融合核（实验）") }, enabled = !locked)
                     FilterChip(selected = flat, onClick = { experiment.cancel(); flat = !flat; if (flat) { fused = false; lookup = false; prefetch = false } }, label = { Text("跨专家队列（实验）") }, enabled = !locked)
                     FilterChip(selected = prefetch, onClick = { experiment.cancel(); prefetch = !prefetch; if (prefetch) { flat = false; fused = false; lookup = false } }, label = { Text("已选专家预读（实验）") }, enabled = !locked)
+                    } else Text("本地候选仅使用原CPU路径；实验优化暂禁用。", style = MaterialTheme.typography.labelSmall)
                     FilterChip(selected = profiling, onClick = { experiment.cancel(); profiling = !profiling }, label = { Text("算子诊断（实验）") }, enabled = !locked)
                     Text("诊断会增加少量开销；仅采集算子时间，不记录输入或生成内容。", style = MaterialTheme.typography.labelSmall)
                     Text("实验上下文仍受6GiB/1.5GiB、热状态和180秒保护；推测只对重复模式可能有效。", style = MaterialTheme.typography.labelSmall)
                 }
+                Text("常规参数按本机模型记住；实验开关每次重置。", style = MaterialTheme.typography.labelSmall)
                 Text(if (machineReady) "上下文由原生分词计数；未通过资源门禁自动停止。" else "单轮512ctx；8线程和较大预填不保证更快。", style = MaterialTheme.typography.labelSmall)
             }
             LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -271,8 +365,8 @@ import kotlinx.coroutines.withContext
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                FilterChip(selected = !thinking, onClick = { thinking = false }, label = { Text("快速") }, enabled = !locked)
-                FilterChip(selected = thinking, onClick = { thinking = true }, label = { Text("思考 " + tokens/2 + "预算") }, enabled = !locked)
+                FilterChip(selected = !thinking, onClick = { thinking = false; saveStableSettings() }, label = { Text("快速") }, enabled = !locked)
+                FilterChip(selected = thinking, onClick = { thinking = true; saveStableSettings() }, label = { Text("思考 " + tokens/2 + "预算") }, enabled = !locked)
                 Text(if (machineReady) "本地多轮" else "单轮", modifier = Modifier.padding(top = 12.dp), style = MaterialTheme.typography.labelSmall)
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -281,7 +375,7 @@ import kotlinx.coroutines.withContext
                 if (busy) OutlinedButton(onClick = { experiment.cancel(); status = "停止中…" }) { Text("停止") }
                 else Button(enabled = ready && !storageBusy && turns.size < HistoryCodec.MAX_TURNS && prompt.isNotBlank(), onClick = {
                     activeQuestion = prompt; reply = ""
-                    val profile = RunProfile(threads, tokens, thinking, prefillLarge, machineReady && lookup, machineReady && fused, machineReady && profiling, machineReady && flat, machineReady && prefetch)
+                    val profile = RunProfile(threads, tokens, thinking, prefillLarge, experimental && lookup, experimental && fused, machineReady && profiling, experimental && flat, experimental && prefetch)
                     busy = if (machineReady) experiment.generateSession(prompt, profile, ctx, turns.toList(), listener)
                         else experiment.generate(prompt, profile, listener)
                     if (busy) { status = "准备生成"; prompt = "" }

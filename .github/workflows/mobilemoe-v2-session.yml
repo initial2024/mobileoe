@@ -1,13 +1,13 @@
-name: MobileMoE V2.5 research unsigned isolated APK (one build)
+name: MobileMoE V2.6 research unsigned isolated APK (one build)
 on:
   push:
-    branches: ['experiment/mobilemoe-v2-research25-20261225']
+    branches: ['experiment/mobilemoe-v2-research26-20261225']
     paths: ['.github/workflows/mobilemoe-v2-session.yml', 'tools/ci/session/**', 'app/**']
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: mobilemoe-v2-research25-once
+  group: mobilemoe-v2-research26-once
   cancel-in-progress: false
 jobs:
   build:
@@ -33,9 +33,9 @@ jobs:
       - name: Deliver unsigned aligned research APK only
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: MobileMoEChat-V2.5-research-unsigned-arm64
+          name: MobileMoEChat-V2.6-research-unsigned-arm64
           path: |
-            ci-out/MobileMoEChat-V2.5-research-unsigned-arm64.apk
+            ci-out/MobileMoEChat-V2.6-research-unsigned-arm64.apk
             ci-out/mobilemoe-flat-selftest-arm64
             ci-out/SHA256SUMS
             ci-out/VERIFY.txt
