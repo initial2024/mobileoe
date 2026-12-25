@@ -1,12 +1,12 @@
-name: MobileMoE MTP ARM64 diagnostic (one free build)
+name: MobileMoE MTP ARM64 diagnostic v2 (one free build)
 on:
   push:
-    branches: ['experiment/mobilemoe-mtp-diagnostic-20261225']
+    branches: ['experiment/mobilemoe-mtp-diagnostic2-20261225']
     paths: ['.github/workflows/mobilemoe-mtp-diagnostic.yml','tools/ci/mtp/**']
 permissions:
   contents: read
 concurrency:
-  group: mobilemoe-mtp-diagnostic-once
+  group: mobilemoe-mtp-diagnostic2-once
   cancel-in-progress: false
 jobs:
   build:
@@ -24,7 +24,7 @@ jobs:
       - name: Verify source, synthetic admission, and build native diagnostic
         run: |
           set -euo pipefail
-          test "$GITHUB_REF_NAME" = experiment/mobilemoe-mtp-diagnostic-20261225
+          test "$GITHUB_REF_NAME" = experiment/mobilemoe-mtp-diagnostic2-20261225
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           tmp=$(mktemp -d)
           mkdir -p ci-out
@@ -34,6 +34,7 @@ jobs:
           git clone --depth 1 --branch b9590 https://github.com/ggml-org/llama.cpp.git "$tmp/upstream"
           test "$(git -C "$tmp/upstream" rev-parse HEAD)" = d2462f8f7ac6d80070a587ffebf6cd73730f4280
           bash tools/ci/mtp/build.sh "$tmp/upstream" "$tmp/build" > "$tmp/native-build.log" 2>&1 || { tail -100 "$tmp/native-build.log"; exit 1; }
+          grep -F "PASS 12 exact shared MTP gate cases" "$tmp/native-build.log" | tee -a ci-out/VERIFY.txt
           tail -8 "$tmp/native-build.log" | tee -a ci-out/VERIFY.txt
           install -m 755 "$tmp/build/libllama_machine.so" ci-out/mobilemoe-mtp-arm64
           cp tools/ci/mtp/diagnose.py ci-out/diagnose.py
@@ -46,7 +47,7 @@ jobs:
       - name: Deliver isolated model-free runner
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: MobileMoE-MTP-ARM64-diagnostic
+          name: MobileMoE-MTP-ARM64-diagnostic2
           path: ci-out/
           if-no-files-found: error
           retention-days: 1

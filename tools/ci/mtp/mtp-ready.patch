@@ -1,41 +1,59 @@
 --- a/tools/server/server-context.h
 +++ b/tools/server/server-context.h
-@@ -79,6 +79,7 @@
+@@ -8,6 +8,7 @@
+ 
+ #include <cstddef>
+ #include <memory>
++#include "mobilemoe_mtp_gate.h"
+ #include <set>
+ 
+ struct server_context_impl; // private implementation
+@@ -79,6 +80,7 @@
      // get server metadata (read-only), can only be called after load_model()
      // not thread-safe, should only be used from the main thread
      server_context_meta get_meta() const;
-+    bool mobilemoe_mtp_ready() const;
++    mobilemoe_mtp_gate_result mobilemoe_mtp_status() const;
  
      // register a callback to be called when sleeping state changes
      // must be set before load_model() is called
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -3574,6 +3574,13 @@
+@@ -3574,6 +3574,16 @@
  
  server_response_reader server_context::get_response_reader() {
      return impl->get_response_reader();
 +}
 +
-+bool server_context::mobilemoe_mtp_ready() const {
-+    const auto & t = impl->params_base.speculative.types;
-+    return t.size() == 1 && t.front() == COMMON_SPECULATIVE_TYPE_DRAFT_MTP &&
-+        impl->ctx_tgt && impl->ctx_dft && impl->spec &&
-+        llama_get_ctx_other(impl->ctx_dft.get()) == impl->ctx_tgt;
++mobilemoe_mtp_gate_result server_context::mobilemoe_mtp_status() const {
++    const bool target = impl->ctx_tgt != nullptr;
++    const bool draft = bool(impl->ctx_dft);
++    const bool spec = bool(impl->spec);
++    const bool linked = target && draft && llama_get_ctx_other(impl->ctx_dft.get()) == impl->ctx_tgt;
++    return mobilemoe_mtp_gate(impl->params_base.speculative.types,
++        COMMON_SPECULATIVE_TYPE_NONE, COMMON_SPECULATIVE_TYPE_DRAFT_MTP,
++        target, draft, spec, linked);
  }
  
  server_context_meta server_context::get_meta() const {
 --- a/tools/cli/cli.cpp
 +++ b/tools/cli/cli.cpp
-@@ -449,7 +449,15 @@
+@@ -449,7 +449,22 @@
  #if defined(__ANDROID__)
      prefetch_enabled = mm_pf_enabled() != 0;
  #endif
 -    mobilemoe_emit({{"kind","ready"},{"context",meta.slot_n_ctx},{"iq2_fused",actual_iq2_fused},{"profile_active",profile_enabled},{"flat_configured",mobilemoe_flat_enabled()!=0},{"prefetch_configured",prefetch_enabled}});
 +    const auto & spec_types = params.speculative.types;
 +    const bool mtp_requested = std::find(spec_types.begin(), spec_types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != spec_types.end();
-+    if (mtp_requested && !cli.ctx_server.mobilemoe_mtp_ready()) {
-+        mobilemoe_emit({{"kind","fatal"},{"code","mtp_not_ready"}});
-+        return 1;
++    if (mtp_requested) {
++        const auto receipt = cli.ctx_server.mobilemoe_mtp_status();
++        if (!receipt.ready) {
++            mobilemoe_emit({{"kind","fatal"},{"code","mtp_not_ready"},
++                {"mtp_reason",receipt.reason},{"mtp_mode_count",receipt.mtp_count},
++                {"mtp_active_count",receipt.active_count},{"mtp_none_count",receipt.none_count},
++                {"mtp_target_context",receipt.target_context},{"mtp_draft_context",receipt.draft_context},
++                {"mtp_spec",receipt.speculative},{"mtp_linked",receipt.linked}});
++            return 1;
++        }
 +    }
 +    json mobilemoe_ready = {{"kind","ready"},{"context",meta.slot_n_ctx},{"iq2_fused",actual_iq2_fused},{"profile_active",profile_enabled},{"flat_configured",mobilemoe_flat_enabled()!=0},{"prefetch_configured",prefetch_enabled}};
 +    if (mtp_requested) mobilemoe_ready["mtp_active"] = true;
@@ -43,3 +61,38 @@
      cli.defaults.cache_prompt = true;
      int64_t last_id = 0;
      llama_tokens prior_prompt;
+--- /dev/null
++++ b/tools/server/mobilemoe_mtp_gate.h
+@@ -0,0 +1,32 @@
++#ifndef MOBILEMOE_MTP_GATE_H
++#define MOBILEMOE_MTP_GATE_H
++#include <cstddef>
++#include <vector>
++// Diagnostic-only: distinguish the inert NONE sentinel from active speculation types.
++// Accept exactly one MTP and no other active types, with true runtime linkage.
++struct mobilemoe_mtp_gate_result {
++    const char * reason;
++    std::size_t mtp_count, active_count, none_count;
++    bool target_context, draft_context, speculative, linked;
++    bool ready;
++};
++template<class T>
++mobilemoe_mtp_gate_result mobilemoe_mtp_gate(const std::vector<T>& types,T none,T mtp,
++        bool target,bool draft,bool speculative,bool linked) {
++    mobilemoe_mtp_gate_result r{"ready",0,0,0,target,draft,speculative,linked,false};
++    for (auto t : types) {
++        if (t == none) { ++r.none_count; continue; }
++        ++r.active_count;
++        if (t == mtp) ++r.mtp_count;
++    }
++    if (r.mtp_count == 0) r.reason="mtp_type_missing";
++    else if (r.mtp_count != 1) r.reason="mtp_type_duplicate";
++    else if (r.active_count != 1) r.reason="mtp_other_active_type";
++    else if (!target) r.reason="mtp_target_context_missing";
++    else if (!draft) r.reason="mtp_draft_context_missing";
++    else if (!speculative) r.reason="mtp_spec_missing";
++    else if (!linked) r.reason="mtp_context_link_mismatch";
++    else r.ready=true;
++    return r;
++}
++#endif

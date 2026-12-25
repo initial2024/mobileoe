@@ -36,6 +36,14 @@ def counts(d,mtp):
  a,b,g=(d[k] for k in ['draft_accepted','draft_n','generated_n'])
  if any(type(x) is not int or x<0 for x in (a,b,g)) or not 0<g<=64 or a>b or a>g or (not mtp and b!=0):raise ValueError('invalid native counters')
  return a,b,g
+def failure_receipt(d):
+ code=d.get('code')
+ # Bounded fixed labels only; do not expose stdout paths/content. Legacy v1 has no receipt.
+ if code!='mtp_not_ready':return 'native failure '+(code if code in ('invalid_frame','context_full','incomplete','unsupported_configuration','invalid_or_failed_request') else 'unknown')
+ keys=['mtp_mode_count','mtp_active_count','mtp_none_count'];flags=['mtp_target_context','mtp_draft_context','mtp_spec','mtp_linked'];reason=d.get('mtp_reason')
+ allowed={'mtp_type_missing','mtp_type_duplicate','mtp_other_active_type','mtp_target_context_missing','mtp_draft_context_missing','mtp_spec_missing','mtp_context_link_mismatch'}
+ if reason not in allowed or any(type(d.get(k)) is not int or not 0<=d[k]<=64 for k in keys) or any(type(d.get(k)) is not bool for k in flags):return 'native failure mtp_not_ready (legacy or malformed receipt)'
+ return 'native failure mtp_not_ready '+json.dumps({k:d[k] for k in ['mtp_reason',*keys,*flags]},separators=(',',':'))
 def selftest():
  base={'kind':'ready','context':512,'iq2_fused':0,'profile_active':False,'flat_configured':False,'prefetch_configured':False};ready(base,False);ready(dict(base,mtp_active=True),True)
  count=2
@@ -48,6 +56,11 @@ def selftest():
   try:counts(x,y)
   except ValueError:count+=1
   else:raise AssertionError('accepted incompatible result')
+ fatal={'kind':'fatal','code':'mtp_not_ready','mtp_reason':'mtp_spec_missing','mtp_mode_count':1,'mtp_active_count':1,'mtp_none_count':1,'mtp_target_context':True,'mtp_draft_context':True,'mtp_spec':False,'mtp_linked':True}
+ assert 'mtp_spec_missing' in failure_receipt(fatal);count+=1
+ assert 'malformed' in failure_receipt(dict(fatal,mtp_reason='/private/path'));count+=1
+ assert 'malformed' in failure_receipt(dict(fatal,mtp_mode_count=-1));count+=1
+ assert 'legacy' in failure_receipt({'code':'mtp_not_ready'});count+=1
  print(f'PASS {count} synthetic readiness/count protocol tests; no device execution')
 def run(a):
  if not a.cool_confirmed:raise ValueError('confirm phone cool and close other apps; no automatic thermal API in Termux')
@@ -82,7 +95,7 @@ def run(a):
    try:d=q.get(timeout=.2)
    except queue.Empty:continue
    if d is None or isinstance(d,Exception):raise RuntimeError('native output failed')
-   if d.get('kind') in ('fatal','error'):raise RuntimeError('native failure '+str(d.get('code')))
+   if d.get('kind') in ('fatal','error'):raise RuntimeError(failure_receipt(d))
    if not seen:
     ready(d,bool(draft));seen=True;req={'id':1,'max_tokens':64,'messages':[{'role':'user','content':PROMPT}]};p.stdin.write(json.dumps(req,ensure_ascii=False).encode()+b'\n');p.stdin.flush();continue
    if d.get('kind')=='delta' and d.get('channel')=='answer':out.extend(bytes.fromhex(d['hex']));assert len(out)<65536

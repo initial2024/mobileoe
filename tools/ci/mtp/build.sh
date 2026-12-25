@@ -23,6 +23,9 @@ git apply --check "$here/profile-split-after-prefetch.patch"
 git apply "$here/profile-split-after-prefetch.patch"
 git apply --check "$mtp/mtp-ready.patch"
 git apply "$mtp/mtp-ready.patch"
+# Compile the identical native gate header that the actual server consumes.
+c++ -std=c++17 -O2 -Wall -Wextra -Werror -I "$out/source/tools/server" "$mtp/mtp_gate_test.cpp" -o "$out/mtp-gate-test"
+"$out/mtp-gate-test"
 cmp "$here/mobilemoe-prefetch.c" ggml/src/ggml-cpu/mobilemoe-prefetch.c
 cmp "$here/mobilemoe-prefetch.h" ggml/src/ggml-cpu/mobilemoe-prefetch.h
 test "$(git diff --name-only | LC_ALL=C sort | paste -sd,)" = ggml/src/ggml-cpu/CMakeLists.txt,ggml/src/ggml-cpu/arch/arm/quants.c,ggml/src/ggml-cpu/ggml-cpu.c,src/llama-mmap.cpp,tools/cli/cli.cpp,tools/server/server-context.cpp,tools/server/server-context.h
@@ -99,7 +102,7 @@ d=subprocess.check_output(['readelf','-dW',str(p)],text=True)
 deps=re.findall(r'NEEDED.*\[(.*?)\]',d)
 assert deps and set(deps)<= {'libc.so','libm.so','libdl.so','liblog.so','libandroid.so'}
 assert not re.search(r'\((?:RPATH|RUNPATH)\)',d)
-assert all(marker in b for marker in [b'MOBILEMOE_DEFER_MMAP',b'MOBILEMOE_MACHINE',b'MMOE_JSON',b'dropped_pairs',b'MOBILEMOE_IQ2_FUSED',b'iq2_fused',b'profile_active',b'wall_us',b'flat_configured',b'flat_ops',b'MOBILEMOE_FLAT_EXPERTS',b'MOBILEMOE_EXPERT_PREFETCH',b'prefetch_configured',b'wide_mm_us',b'mtp_active',b'mtp_not_ready',b'draft_accepted'])
+assert all(marker in b for marker in [b'MOBILEMOE_DEFER_MMAP',b'MOBILEMOE_MACHINE',b'MMOE_JSON',b'dropped_pairs',b'MOBILEMOE_IQ2_FUSED',b'iq2_fused',b'profile_active',b'wall_us',b'flat_configured',b'flat_ops',b'MOBILEMOE_FLAT_EXPERTS',b'MOBILEMOE_EXPERT_PREFETCH',b'prefetch_configured',b'wide_mm_us',b'mtp_active',b'mtp_not_ready',b'mtp_reason',b'mtp_mode_count',b'mtp_draft_context',b'draft_accepted'])
 print('PASS static ARM64 Android ELF checks; device inference untested')
 PY2
 sha256sum "$bin" | awk '{print $1}' > "$out/MACHINE_SHA256"
